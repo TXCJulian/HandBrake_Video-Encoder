@@ -10,7 +10,7 @@ from fastapi.requests import Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as _HTTPException
 
-from app import config, encoders
+from app import config, encoder_map, encoders
 from app.gpu import detect_gpu_name
 from app.handbrake_runner import handbrake_info
 from app.job_manager import Job, QueueFull, manager
@@ -129,6 +129,14 @@ def health() -> dict:
         reasons.append("HandBrakeCLI reported no usable encoders")
     if not config.ALLOWED_ROOTS:
         reasons.append("ENCODER_ALLOWED_ROOTS is empty; every request will be rejected")
+    map_error = encoder_map.load_error()
+    if map_error:
+        reasons.append(f"encoders.json is invalid; no SVT-AV1-HDR encoders offered: {map_error}")
+    # The SVT-AV1-HDR build, described separately so existing consumers of the
+    # stock fields above (Media-Helper) see no change in their meaning.
+    virtual = encoder_map.virtual_encoders()
+    hdr_binary = next(iter(virtual.values())).binary if virtual else None
+    hdr_info = handbrake_info(hdr_binary) if hdr_binary else {"available": False, "version": ""}
     try:
         gpu_name = detect_gpu_name()
     except Exception:
@@ -141,6 +149,10 @@ def health() -> dict:
         "handbrake_version": info["version"],
         "encoders": available,
         "encoder_presets": encoder_presets,
+        "virtual_encoders": {name: target.encoder for name, target in virtual.items()},
+        "handbrake_hdr_available": hdr_info["available"],
+        "handbrake_hdr_version": hdr_info["version"],
+        "svt_av1_hdr_version": encoder_map.svt_av1_hdr_version(),
         "gpu_name": gpu_name,
         "allowed_roots": config.ALLOWED_ROOTS,
         "workers": config.WORKERS,

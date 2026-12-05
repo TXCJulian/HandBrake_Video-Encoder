@@ -304,21 +304,25 @@ def run_encode(
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
-@functools.lru_cache(maxsize=1)
-def handbrake_info() -> dict:
-    """Describe the HandBrakeCLI binary: whether it runs, and its version.
+@functools.lru_cache(maxsize=4)
+def handbrake_info(binary: str | None = None) -> dict:
+    """Describe a HandBrakeCLI binary: whether it runs, and its version.
+
+    *binary* defaults to the stock build; the SVT-AV1-HDR build is described
+    by passing its path.
 
     Cached for the process lifetime — the binary cannot change under a
     running container. Never raises: being on PATH is not the same as being
     runnable (a wrong-architecture binary resolves fine then fails to exec),
     so an unrunnable binary is reported as ``available: False``.
     """
-    path = shutil.which(config.HANDBRAKE_BIN)
+    binary = binary or config.HANDBRAKE_BIN
+    path = shutil.which(binary)
     if path is None:
         return {"available": False, "version": "", "path": ""}
     try:
         result = subprocess.run(
-            [config.HANDBRAKE_BIN, "--version"],
+            [binary, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

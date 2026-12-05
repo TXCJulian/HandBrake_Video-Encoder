@@ -532,3 +532,107 @@ def test_a_normal_body_is_unaffected(client):
         },
     )
     assert r.status_code == 202
+
+
+# --- virtual encoders (SVT-AV1-HDR build) -------------------------------------
+
+from tests.hdr_fakes import fake_binaries, write_map  # noqa: E402
+
+_REAL_AVAILABLE = encoders.available_encoders
+_REAL_PRESETS = encoders.encoder_presets
+
+STOCK_HELP = """\
+   -e, --encoder <string>  Select video encoder:
+                               x264
+                               svt_av1
+   -q, --quality <float>   Set video quality
+"""
+
+HDR_PRESET_DOC = {
+    "PresetList": [
+        {"PresetName": "HDR", "VideoEncoder": "svt_av1_hdr_10bit", "FileFormat": "av_mkv",
+         "VideoPreset": "veryfast"}
+    ]
+}
+
+
+@pytest.fixture
+def real_probes(monkeypatch):
+    """Undo the client fixture's stubs so the real encoder probing runs."""
+    encoders.reset_cache()
+    monkeypatch.setattr(encoders, "available_encoders", _REAL_AVAILABLE)
+    monkeypatch.setattr(encoders, "encoder_presets", _REAL_PRESETS)
+    monkeypatch.setattr(main, "detect_gpu_name", lambda: None)
+    monkeypatch.setattr(
+        main,
+        "handbrake_info",
+        lambda binary=None: {"available": True, "version": "1.11.2", "path": binary or "/x"},
+    )
+    yield
+    encoders.reset_cache()
+
+
+def test_health_lists_virtual_encoders_and_their_presets(client, real_probes, tmp_path, monkeypatch):
+    c, _ = client
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=STOCK_HELP)
+    body = c.get("/health").json()
+    assert body["status"] == "ok"
+    assert body["encoders"] == ["x264", "svt_av1", "svt_av1_hdr", "svt_av1_hdr_10bit"]
+    assert body["encoder_presets"]["svt_av1_hdr"] == ["-1", "0", "4", "13"]
+    assert body["virtual_encoders"] == {
+        "svt_av1_hdr": "svt_av1", "svt_av1_hdr_10bit": "svt_av1_10bit",
+    }
+    assert body["handbrake_hdr_available"] is True
+    assert body["handbrake_hdr_version"] == "1.11.2"
+    assert body["svt_av1_hdr_version"] == "4.3.1"
+
+
+def test_health_degraded_when_encoder_map_broken(client, real_probes, tmp_path, monkeypatch):
+    c, _ = client
+    write_map(tmp_path, monkeypatch, content="{not json")
+    fake_binaries(monkeypatch, stock_help=STOCK_HELP)
+    body = c.get("/health").json()
+    assert body["status"] == "degraded"
+    assert any("encoders.json" in r for r in body["reasons"])
+    assert body["encoders"] == ["x264", "svt_av1"]
+    assert body["virtual_encoders"] == {}
+
+
+def test_health_without_map_keeps_its_old_shape(client, real_probes, monkeypatch):
+    c, _ = client
+    fake_binaries(monkeypatch, stock_help=STOCK_HELP)
+    body = c.get("/health").json()
+    assert body["status"] == "ok"
+    assert body["virtual_encoders"] == {}
+    assert body["handbrake_hdr_available"] is False
+
+
+def test_job_with_virtual_encoder_and_missing_hdr_binary_is_409(client, real_probes, tmp_path, monkeypatch):
+    c, media = client
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=STOCK_HELP, hdr_missing=True)
+    r = c.post("/jobs", json={
+        "source_path": str(media / "movie.mkv"),
+        "preset_json": HDR_PRESET_DOC,
+        "preset_name": "HDR",
+    })
+    assert r.status_code == 409
+    assert r.json()["code"] == "encoder_unavailable"
+    assert r.json()["encoder"] == "svt_av1_hdr_10bit"
+
+
+def test_job_with_virtual_encoder_rejects_speed_preset_not_in_hdr_list_400(
+    client, real_probes, tmp_path, monkeypatch
+):
+    c, media = client
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=STOCK_HELP)
+    r = c.post("/jobs", json={
+        "source_path": str(media / "movie.mkv"),
+        "preset_json": HDR_PRESET_DOC,
+        "preset_name": "HDR",
+    })
+    assert r.status_code == 400
+    assert r.json()["code"] == "invalid_video_preset"
+    assert r.json()["valid_presets"] == ["-1", "0", "4", "13"]
