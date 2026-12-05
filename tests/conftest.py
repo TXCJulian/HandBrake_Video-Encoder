@@ -33,3 +33,19 @@ def fake_handbrake(tmp_path):
         return [sys.executable, str(script)]
 
     return _install
+
+
+@pytest.fixture(autouse=True)
+def _no_encoder_map(tmp_path, monkeypatch):
+    """Every test starts without a virtual encoder map.
+
+    The real map lives at an absolute path inside the image; a test run inside
+    that image (or on a host that happens to have the file) must not pick it
+    up. Tests that need a map write one and point ENCODER_MAP_PATH at it.
+    """
+    from app import config, encoder_map
+
+    monkeypatch.setattr(config, "ENCODER_MAP_PATH", str(tmp_path / "no-encoders.json"))
+    encoder_map.reset_cache()
+    yield
+    encoder_map.reset_cache()

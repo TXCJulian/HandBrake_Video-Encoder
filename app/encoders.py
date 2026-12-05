@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 
-from app import config
+from app import config, encoder_map
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +60,31 @@ def parse_encoder_list(output: str) -> list[str]:
     return names
 
 
+def _probe_encoders(binary: str) -> list[str]:
+    """Encoder names *binary* reports. Never raises; [] when it cannot run."""
+    try:
+        result = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        output = (result.stdout or "") + (result.stderr or "")
+        return parse_encoder_list(output) if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Could not probe %s encoders", binary, exc_info=True)
+        return []
+
+
 def available_encoders() -> list[str]:
     """Encoders this build supports, probed once and cached.
+
+    The stock binary's own list, followed by each virtual encoder from the
+    base image's map (``app.encoder_map``) whose binary actually offers the
+    real encoder it maps to. A virtual name whose binary is missing or lacks
+    that encoder is left out, so it is refused as unavailable rather than
+    run somewhere else.
 
     Never raises: a missing or unrunnable HandBrakeCLI yields an empty list,
     which ``/health`` reports as degraded rather than crashing the service.
@@ -71,19 +94,17 @@ def available_encoders() -> list[str]:
         if _cache is not None:
             return list(_cache)
         gen = _generation
-    try:
-        result = subprocess.run(
-            [config.HANDBRAKE_BIN, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        output = (result.stdout or "") + (result.stderr or "")
-        names = parse_encoder_list(output) if result.returncode == 0 else []
-    except (OSError, subprocess.SubprocessError):
-        logger.warning("Could not probe HandBrakeCLI encoders", exc_info=True)
-        names = []
+    probed: dict[str, list[str]] = {}
+
+    def offered(binary: str) -> list[str]:
+        if binary not in probed:
+            probed[binary] = _probe_encoders(binary)
+        return probed[binary]
+
+    names = list(offered(config.HANDBRAKE_BIN))
+    for name, target in encoder_map.virtual_encoders().items():
+        if target.encoder in offered(target.binary):
+            names.append(name)
     with _lock:
         if _generation == gen:
             _cache = names
@@ -149,9 +170,12 @@ def encoder_presets(encoder: str) -> list[str]:
         if cached is not None:
             return list(cached)
         gen = _generation
+    # A virtual encoder's presets come from its own binary, asked under the
+    # real name; the cache stays keyed by the name the caller used.
+    target = encoder_map.resolve(encoder)
     try:
         result = subprocess.run(
-            [config.HANDBRAKE_BIN, "--encoder-preset-list", encoder],
+            [target.binary, "--encoder-preset-list", target.encoder],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -163,7 +187,9 @@ def encoder_presets(encoder: str) -> list[str]:
         # real binary, whose stdout is empty for this flag. Both are joined so
         # the parser keeps working if that ever changes.
         output = (result.stdout or "") + (result.stderr or "")
-        names = parse_preset_list(output, encoder) if result.returncode == 0 else []
+        names = (
+            parse_preset_list(output, target.encoder) if result.returncode == 0 else []
+        )
     except (OSError, subprocess.SubprocessError):
         logger.warning(
             "Could not probe HandBrakeCLI presets for %s", encoder, exc_info=True

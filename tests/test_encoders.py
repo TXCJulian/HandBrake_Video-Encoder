@@ -247,3 +247,98 @@ def test_reset_cache_clears_preset_cache(monkeypatch):
     encoders.reset_cache()
     encoders.encoder_presets("qsv_h265")
     assert calls["n"] == 2
+
+
+# --- virtual encoders (the SVT-AV1-HDR build) ---------------------------------
+
+HDR_BIN = "/usr/local/bin/HandBrakeCLI-hdr"
+
+HDR_HELP = """\
+   -e, --encoder <string>  Select video encoder:
+                               x264
+                               svt_av1
+                               svt_av1_10bit
+   -q, --quality <float>   Set video quality
+"""
+
+SVT_PRESETS = """\
+Available --encoder-preset values for 'svt_av1' encoder:
+    -1
+    0
+    4
+    13
+HandBrake has exited.
+"""
+
+
+def _write_map(tmp_path, monkeypatch):
+    import json
+
+    from app import config, encoder_map
+
+    path = tmp_path / "encoders.json"
+    path.write_text(json.dumps({
+        "schema": 1,
+        "svt_av1_hdr_version": "4.3.1",
+        "virtual_encoders": {
+            "svt_av1_hdr": {"binary": HDR_BIN, "encoder": "svt_av1"},
+            "svt_av1_hdr_10bit": {"binary": HDR_BIN, "encoder": "svt_av1_10bit"},
+        },
+    }))
+    monkeypatch.setattr(config, "ENCODER_MAP_PATH", str(path))
+    encoder_map.reset_cache()
+
+
+def _fake_binaries(monkeypatch, hdr_help=HDR_HELP, hdr_missing=False, seen=None):
+    """subprocess.run stand-in answering per binary (cmd[0])."""
+
+    def _run(cmd, *_a, **_k):
+        if seen is not None:
+            seen.append(list(cmd))
+        if cmd[0] == HDR_BIN:
+            if hdr_missing:
+                raise FileNotFoundError(HDR_BIN)
+            if "--help" in cmd:
+                return type("R", (), {"returncode": 0, "stdout": hdr_help, "stderr": ""})()
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": SVT_PRESETS})()
+        return type("R", (), {"returncode": 0, "stdout": HELP, "stderr": ""})()
+
+    monkeypatch.setattr(encoders.subprocess, "run", _run)
+
+
+def test_virtual_listed_when_hdr_binary_lists_svt_av1(tmp_path, monkeypatch):
+    _write_map(tmp_path, monkeypatch)
+    _fake_binaries(monkeypatch)
+    listed = encoders.available_encoders()
+    assert listed[-2:] == ["svt_av1_hdr", "svt_av1_hdr_10bit"]
+    assert "nvenc_h264" in listed
+
+
+def test_virtual_absent_when_hdr_binary_missing(tmp_path, monkeypatch):
+    _write_map(tmp_path, monkeypatch)
+    _fake_binaries(monkeypatch, hdr_missing=True)
+    listed = encoders.available_encoders()
+    assert "svt_av1_hdr" not in listed
+    assert "nvenc_h264" in listed
+
+
+def test_virtual_absent_when_hdr_help_lacks_real_encoder(tmp_path, monkeypatch):
+    _write_map(tmp_path, monkeypatch)
+    _fake_binaries(monkeypatch, hdr_help=HELP)  # stock-like help: no svt_av1 at all
+    listed = encoders.available_encoders()
+    assert "svt_av1_hdr" not in listed
+    assert "svt_av1_hdr_10bit" not in listed
+
+
+def test_presets_for_virtual_probe_hdr_binary_with_real_name(tmp_path, monkeypatch):
+    _write_map(tmp_path, monkeypatch)
+    seen: list[list[str]] = []
+    _fake_binaries(monkeypatch, seen=seen)
+    assert encoders.encoder_presets("svt_av1_hdr") == ["-1", "0", "4", "13"]
+    assert [HDR_BIN, "--encoder-preset-list", "svt_av1"] in seen
+
+
+def test_virtual_is_available(tmp_path, monkeypatch):
+    _write_map(tmp_path, monkeypatch)
+    _fake_binaries(monkeypatch)
+    assert encoders.is_available("svt_av1_hdr_10bit")
