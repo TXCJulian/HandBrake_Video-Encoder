@@ -69,11 +69,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # linux/amd64 only, deliberately. The Dockerfile disables NVENC/QSV/VCE
-      # on arm64 (they are amd64-only), so an arm64 image would be a CPU-only
-      # x264 encoder -- the opposite of this service's purpose -- and building
-      # it would mean a QEMU-emulated HandBrake source compile measured in
-      # hours. The sibling services are multi-arch; this one is not, on purpose.
+      # linux/amd64 only, deliberately: the HandBrake base image
+      # (ghcr.io/txcjulian/handbrake-base) is amd64-only, since NVENC/QSV/VCE
+      # are amd64-only and an arm64 image would be a CPU-only encoder -- the
+      # opposite of this service's purpose.
       - name: Build image
         uses: docker/build-push-action@v7
         with:
@@ -81,14 +80,15 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: handbrake-video-encoder:ci
-          # Always resolve the newest ubuntu:26.04 rather than a cached digest.
+          # Always resolve the pinned base tag's newest build: the base image
+          # rebuilds it weekly (Mondays 02:00 UTC) with Ubuntu security updates.
           pull: true
-          # HandBrake is compiled from source, which is ~30-60 min cold. Without
-          # this cache every push would pay that again. The weekly scheduled
-          # run skips it on purpose: cached apt layers would otherwise keep
-          # shipping last week's packages, defeating the security rebuild.
-          # cache-to still runs, so the fresh layers seed the cache for the
-          # publish step below and for the next push.
+          # HandBrake itself is compiled in the base image; this build only
+          # adds drivers and the app. The weekly scheduled run skips the cache
+          # on purpose: cached apt layers would otherwise keep shipping last
+          # week's packages, defeating the security rebuild. cache-to still
+          # runs, so the fresh layers seed the cache for the publish step below
+          # and for the next push.
           no-cache: ${{ github.event_name == 'schedule' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -115,6 +115,15 @@ jobs:
             -Z "Very Fast 1080p30" \
             --preset-export "E2E x264" --preset-export-file /work/preset.json
           test -s /tmp/e2e/preset.json
+          # The same exported preset, switched to the virtual encoder: proves
+          # the service routes svt_av1_hdr_10bit to HandBrakeCLI-hdr under its
+          # real name. The x264 speed preset is not an SVT-AV1 one, so it is
+          # replaced too.
+          jq '.PresetList[0] |= (.PresetName = "E2E SVT-AV1-HDR"
+                                | .VideoEncoder = "svt_av1_hdr_10bit"
+                                | .VideoPreset = "10")' \
+            /tmp/e2e/preset.json > /tmp/e2e/preset-hdr.json
+          test "$(jq -r '.PresetList[0].VideoEncoder' /tmp/e2e/preset-hdr.json)" = svt_av1_hdr_10bit
 
       - name: Start the service
         run: |
@@ -125,6 +134,9 @@ jobs:
 
       - name: Run the end-to-end encode
         run: python scripts/e2e_encode.py --media-dir /tmp/e2e --preset-file /tmp/e2e/preset.json
+
+      - name: Run the end-to-end encode with SVT-AV1-HDR
+        run: python scripts/e2e_encode.py --media-dir /tmp/e2e --preset-file /tmp/e2e/preset-hdr.json
 
       - name: Service logs
         if: always()

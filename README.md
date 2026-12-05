@@ -14,6 +14,13 @@ music tagging) have no use for it. Keeping it separate means those deployments
 never build or pull it, and the encoding runs on whichever machine actually has
 the hardware.
 
+The HandBrake build itself lives in a separate base image,
+[HandBrake_CLI-Base](https://github.com/TXCJulian/HandBrake_CLI-Base)
+(`ghcr.io/txcjulian/handbrake-base`), which this image starts `FROM`. It ships
+the stock `HandBrakeCLI` and a second build, `HandBrakeCLI-hdr`, with SVT-AV1
+swapped for [SVT-AV1-HDR](https://github.com/juliobbv-p/svt-av1-hdr). This repo
+only adds the GPU drivers and the service, so it builds in minutes.
+
 Unlike the sibling
 [Whisper_Lyric-Transcriber](https://github.com/TXCJulian/Whisper_Lyric-Transcriber)
 service, this is a **single image for every GPU vendor**. A build spike
@@ -69,6 +76,29 @@ what this specific machine can actually do. A GPU-less host legitimately
 reports software encoders only (`x264`, `x265`, `svt_av1`, ...); that is
 expected, not a misconfiguration.
 
+### SVT-AV1-HDR (`svt_av1_hdr`, `svt_av1_hdr_10bit`)
+
+Two extra encoders run on the SVT-AV1-HDR build instead of stock SVT-AV1.
+Choose them by name in the preset; nothing else changes:
+
+```json
+"VideoEncoder": "svt_av1_hdr_10bit",
+"VideoPreset": "4",
+"VideoOptionExtra": "tune=6:variance-boost-curve=3"
+```
+
+The service runs such a preset on `HandBrakeCLI-hdr` with the name translated
+to the real one (`svt_av1_10bit`); the caller's document is not modified.
+Fork-only settings go into `VideoOptionExtra`, which HandBrake passes to the
+encoder as-is. SVT-AV1-HDR allocates bits differently from stock SVT-AV1, so
+the same CRF does not give the same size or quality.
+
+Which name runs where comes from the base image's
+`/usr/local/share/handbrake/encoders.json`. A virtual encoder is only listed
+in `/health` when its binary actually offers it. A preset asking for one that
+isn't available is refused with `409 encoder_unavailable`. It is never encoded
+with stock SVT-AV1 instead.
+
 To debug a GPU host that reports no hardware encoders, `vainfo` is installed:
 
 ```bash
@@ -85,7 +115,8 @@ docker compose exec handbrake-encoder vainfo
 | `ENCODER_MAX_QUEUE` | `100` | Jobs allowed to wait for a worker before `POST /jobs` refuses with `503 queue_full`. Bounds the backlog, not running jobs (already capped by `ENCODER_WORKERS`). Set `0` to disable. |
 | `ENCODER_MAX_BODY_BYTES` | `1000000` | Largest accepted request body. Real preset documents are a few KB. |
 | `ENCODER_GPU_NAME` | *(auto-detected)* | Optional display name for the GPU shown by `/health`; useful when the container cannot expose `nvidia-smi` or PCI information. |
-| `HANDBRAKE_BIN` | `HandBrakeCLI` | Path to the binary. |
+| `HANDBRAKE_BIN` | `HandBrakeCLI` | Path to the stock binary. |
+| `ENCODER_MAP_PATH` | `/usr/local/share/handbrake/encoders.json` | The base image's virtual encoder map. Missing means no `svt_av1_hdr*` encoders; invalid means the same plus `/health` `degraded` with the reason. |
 | `PORT` | `3335` | HTTP port inside the container. |
 | `PUID` / `PGID` | `1000` | User the process runs as (applied by `entrypoint.sh`, not read by the app itself). Match your media share's owner. |
 | `UMASK` | `022` | Creation mask applied by `entrypoint.sh`. Use `002` with a shared group/setgid NAS so encoder outputs are group-writable (`0664` files, `0775` directories). |
@@ -96,7 +127,7 @@ For the shared-media model, set `PGID=2000` and `UMASK=002`; `entrypoint.sh` app
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Status, HandBrake version, probed encoders and their supported speed presets, best-effort GPU model, allowed roots. |
+| `GET` | `/health` | Status, HandBrake version, probed encoders (including available virtual ones) and their supported speed presets, best-effort GPU model, allowed roots. Also `virtual_encoders` (virtual name → real encoder), `handbrake_hdr_available`, `handbrake_hdr_version` and `svt_av1_hdr_version` for the SVT-AV1-HDR build. |
 | `POST` | `/jobs` | Queue an encode. `202` with `{"job_id": "..."}`. |
 | `GET` | `/jobs/{id}` | Status, progress, `eta_seconds`, `output_path`, encoder used, error. |
 | `DELETE` | `/jobs/{id}` | Cancel if running, then delete. |
@@ -166,3 +197,11 @@ docker rm -f hb-e2e
 
 It covers the software x264 path only. Hardware encoders need real GPUs and
 stay a deployment check.
+
+## Updating HandBrake
+
+HandBrake and SVT-AV1-HDR versions are set in the base image. To move this
+service to a new one, change the `FROM` tag in the `Dockerfile` to the base
+image's new `<HandBrake>-svthdr<SVT-AV1-HDR>` tag. The pinned tag itself is
+rebuilt weekly with Ubuntu security updates, which this repo's weekly build
+pulls automatically.
