@@ -58,9 +58,12 @@ class HandBrakeError(RuntimeError):
 
 
 def build_encode_command(
-    src: str, dst: str, preset_file: str, preset_name: str
+    src: str, dst: str, preset_file: str, preset_name: str, binary: str | None = None
 ) -> list[str]:
     """Argv for a preset-driven encode.
+
+    *binary* is the HandBrakeCLI build to run (``app.encoder_map`` picks it);
+    ``None`` means the stock one.
 
     Pure and argv-only: every value is a separate list element, so a preset
     name is never re-parsed as a flag no matter what it contains. This is
@@ -68,7 +71,7 @@ def build_encode_command(
     while accepting no HandBrake arguments at all.
     """
     return [
-        *_handbrake_cmd(),
+        *([binary] if binary else _handbrake_cmd()),
         "--json",
         "--preset-import-file",
         preset_file,

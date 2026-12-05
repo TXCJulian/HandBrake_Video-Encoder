@@ -114,3 +114,44 @@ def test_video_preset_is_empty_when_blank_or_wrong_type():
 
 def test_video_preset_is_stripped():
     assert preset_video_preset({"VideoPreset": " balanced "}) == "balanced"
+
+
+# --- with_encoder (virtual encoder rewrite) ----------------------------------
+
+def _two_leaf_doc():
+    return {
+        "PresetList": [
+            {
+                "Folder": True,
+                "PresetName": "Mine",
+                "ChildrenArray": [
+                    {"PresetName": "HDR", "VideoEncoder": "svt_av1_hdr_10bit"},
+                    {"PresetName": "Other", "VideoEncoder": "svt_av1_hdr_10bit"},
+                ],
+            }
+        ]
+    }
+
+
+def test_with_encoder_replaces_only_the_named_leaf():
+    from app.presets import with_encoder
+
+    out = with_encoder(_two_leaf_doc(), "HDR", "svt_av1_10bit")
+    leaves = out["PresetList"][0]["ChildrenArray"]
+    assert leaves[0]["VideoEncoder"] == "svt_av1_10bit"
+    assert leaves[1]["VideoEncoder"] == "svt_av1_hdr_10bit"
+
+
+def test_with_encoder_does_not_mutate_the_input():
+    from app.presets import with_encoder
+
+    doc = _two_leaf_doc()
+    with_encoder(doc, "HDR", "svt_av1_10bit")
+    assert doc == _two_leaf_doc()
+
+
+def test_with_encoder_unknown_preset_raises():
+    from app.presets import with_encoder
+
+    with pytest.raises(PresetError):
+        with_encoder(_two_leaf_doc(), "Nope", "svt_av1")

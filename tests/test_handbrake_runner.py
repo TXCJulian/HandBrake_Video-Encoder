@@ -420,3 +420,17 @@ def test_raising_on_progress_does_not_fail_a_healthy_encode(fake_handbrake, capl
     assert any(
         "on_progress" in record.getMessage() for record in caplog.records
     )
+
+
+def test_build_encode_command_defaults_to_the_stock_binary(monkeypatch):
+    monkeypatch.setattr("app.handbrake_runner.config.HANDBRAKE_BIN", "/opt/HandBrakeCLI")
+    cmd = build_encode_command("/a/in.mkv", "/a/out.mkv", "/tmp/p.json", "P")
+    assert cmd[0] == "/opt/HandBrakeCLI"
+
+
+def test_build_encode_command_runs_the_given_binary():
+    cmd = build_encode_command(
+        "/a/in.mkv", "/a/out.mkv", "/tmp/p.json", "P", binary="/usr/local/bin/HandBrakeCLI-hdr"
+    )
+    assert cmd[0] == "/usr/local/bin/HandBrakeCLI-hdr"
+    assert cmd[1:] == build_encode_command("/a/in.mkv", "/a/out.mkv", "/tmp/p.json", "P")[1:]
