@@ -1,68 +1,20 @@
-# ---- build stage -----------------------------------------------------------
-FROM ubuntu:26.04 AS build
-ARG DEBIAN_FRONTEND=noninteractive
-ARG HANDBRAKE_VERSION=1.11.2
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      autoconf automake build-essential cmake git libass-dev libbz2-dev \
-      libfontconfig-dev libfreetype-dev libfribidi-dev libharfbuzz-dev \
-      libjansson-dev liblzma-dev libmp3lame-dev libnuma-dev libogg-dev \
-      libopus-dev libsamplerate0-dev libspeex-dev libtheora-dev libtool \
-      libtool-bin libturbojpeg0-dev libvorbis-dev libx11-dev libx264-dev \
-      libxml2-dev libvpx-dev m4 make meson nasm ninja-build patch pkg-config \
-      python3 tar zlib1g-dev ca-certificates \
-      libva-dev libdrm-dev \
-      curl clang llvm libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# libdovi (Dolby Vision RPU parsing/injection) is a Rust crate built through
-# cargo-c. HandBrake treats it as optional, so --enable-libdovi below is
-# required; without it, the build can succeed while silently dropping DoVi
-# metadata from x265 encodes.
-# libssl-dev above is cargo-c's own build-time dep (TLS for crates.io);
-# clang/llvm are HandBrake's own NVENC/NVDEC requirement, not cargo-c's,
-# though clang incidentally also covers cargo-c's bindgen use.
-ENV RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/rust PATH="/opt/rust/bin:$PATH"
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-      | sh -s -- -y --profile minimal --default-toolchain stable \
-    && cargo install cargo-c --locked
-
-RUN git clone --depth 1 --branch ${HANDBRAKE_VERSION} \
-      https://github.com/HandBrake/HandBrake.git /src
-WORKDIR /src
-
-# NVENC/QSV/VCE are amd64-only. On arm64 the build falls back to the CPU
-# encoders (x264/x265), which is the only thing that hardware can do anyway.
-# NVDEC needs its own flag: HandBrake's configure defaults --enable-nvenc to
-# on but --enable-nvdec to off, so it must be requested explicitly or the
-# build reports "nvdec: is not compiled into this build" despite NVENC working.
-RUN set -eux; \
-    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
-      GPU_FLAGS="--enable-nvenc --enable-nvdec --enable-qsv --enable-vce"; \
-    else \
-      GPU_FLAGS=""; \
-    fi; \
-    ./configure --launch-jobs="$(nproc)" --launch --disable-gtk --enable-libdovi ${GPU_FLAGS}
-
-# ---- runtime stage ---------------------------------------------------------
-# Keep the runtime base on the same Ubuntu release as the build stage. The CLI
-# links against system libraries from the build stage, so runtime packages need
-# to provide the matching ABI. Recheck the runtime package list when changing
-# either base image.
-FROM ubuntu:26.04
+# HandBrakeCLI comes from the HandBrake base image
+# (https://github.com/TXCJulian/HandBrake_CLI-Base): stock HandBrakeCLI with
+# NVENC/NVDEC/QSV/VCE, HandBrakeCLI-hdr (SVT-AV1-HDR), the virtual encoder map
+# app/encoder_map.py reads, license notices, and the NVIDIA runtime env that
+# lets NVENC load. Pinned to a version tag: the base rebuilds that tag weekly
+# with Ubuntu security updates, but a HandBrake or SVT-AV1-HDR version change
+# only arrives by changing this line.
+FROM ghcr.io/txcjulian/handbrake-base:1.11.2-svthdr4.3.1
 ARG DEBIAN_FRONTEND=noninteractive
 
+# util-linux provides setpriv for entrypoint.sh's privilege drop; python3 runs
+# the service. The HandBrake runtime libraries come with the base image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libass9 libjansson4 libmp3lame0 libnuma1 libogg0 libopus0 \
-      libsamplerate0 libspeex1 libtheoradec2 libtheoraenc2 \
-      libturbojpeg0 libvorbis0a \
-      libvorbisenc2 libx264-165 libvpx12 libfribidi0 libharfbuzz0b \
-      libfontconfig1 libfreetype6 \
-      libva2 libva-drm2 libdrm2 \
       util-linux python3 python3-venv ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Vendor userspace drivers. libva2/libva-drm2 above are only the *API*; without
+# Vendor userspace drivers. The base image's libva2/libva-drm2 are only the *API*; without
 # a driver behind them /usr/lib/x86_64-linux-gnu/dri is empty and every hardware
 # encoder fails at init even with /dev/dri passed through and a working GPU.
 #
@@ -103,8 +55,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y software-properties-common \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*
-
-COPY --from=build /src/build/HandBrakeCLI /usr/local/bin/HandBrakeCLI
 
 # PEP 668: Ubuntu's system Python is externally managed and refuses a bare
 # `pip install`, so the dependencies live in a venv that is first on PATH.

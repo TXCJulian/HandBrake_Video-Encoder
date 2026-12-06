@@ -24,6 +24,10 @@ def parse_roots(raw: str) -> list[str]:
 
 ALLOWED_ROOTS: list[str] = parse_roots(os.getenv("ENCODER_ALLOWED_ROOTS", ""))
 HANDBRAKE_BIN: str = os.getenv("HANDBRAKE_BIN", "HandBrakeCLI")
+ENCODER_MAP_PATH: str = os.getenv(
+    "ENCODER_MAP_PATH", "/usr/local/share/handbrake/encoders.json"
+)
+"""The base image's virtual encoder map (see ``app.encoder_map``)."""
 WORKERS: int = int(os.getenv("ENCODER_WORKERS", "1"))
 JOB_TTL_SECONDS: int = int(os.getenv("ENCODER_JOB_TTL", "3600"))
 PORT: int = int(os.getenv("PORT", "3335"))

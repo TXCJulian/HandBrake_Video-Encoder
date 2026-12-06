@@ -247,3 +247,46 @@ def test_reset_cache_clears_preset_cache(monkeypatch):
     encoders.reset_cache()
     encoders.encoder_presets("qsv_h265")
     assert calls["n"] == 2
+
+
+# --- virtual encoders (the SVT-AV1-HDR build) ---------------------------------
+
+from tests.hdr_fakes import HDR_BIN, fake_binaries, write_map  # noqa: E402
+
+
+def test_virtual_listed_when_hdr_binary_lists_svt_av1(tmp_path, monkeypatch):
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=HELP)
+    listed = encoders.available_encoders()
+    assert listed[-2:] == ["svt_av1_hdr", "svt_av1_hdr_10bit"]
+    assert "nvenc_h264" in listed
+
+
+def test_virtual_absent_when_hdr_binary_missing(tmp_path, monkeypatch):
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=HELP, hdr_missing=True)
+    listed = encoders.available_encoders()
+    assert "svt_av1_hdr" not in listed
+    assert "nvenc_h264" in listed
+
+
+def test_virtual_absent_when_hdr_help_lacks_real_encoder(tmp_path, monkeypatch):
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=HELP, hdr_help=HELP)  # stock-like help: no svt_av1 at all
+    listed = encoders.available_encoders()
+    assert "svt_av1_hdr" not in listed
+    assert "svt_av1_hdr_10bit" not in listed
+
+
+def test_presets_for_virtual_probe_hdr_binary_with_real_name(tmp_path, monkeypatch):
+    write_map(tmp_path, monkeypatch)
+    seen: list[list[str]] = []
+    fake_binaries(monkeypatch, stock_help=HELP, seen=seen)
+    assert encoders.encoder_presets("svt_av1_hdr") == ["-1", "0", "4", "13"]
+    assert [HDR_BIN, "--encoder-preset-list", "svt_av1"] in seen
+
+
+def test_virtual_is_available(tmp_path, monkeypatch):
+    write_map(tmp_path, monkeypatch)
+    fake_binaries(monkeypatch, stock_help=HELP)
+    assert encoders.is_available("svt_av1_hdr_10bit")

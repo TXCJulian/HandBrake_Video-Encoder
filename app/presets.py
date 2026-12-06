@@ -6,6 +6,7 @@ here touches the filesystem or a subprocess, so it is fully testable
 without HandBrake installed.
 """
 
+import copy
 from typing import Any
 
 # HandBrake muxer name -> the file extension the output must carry.
@@ -92,3 +93,15 @@ def preset_extension(preset: dict) -> str:
             f"FileFormat: {file_format!r}. Known: {sorted(_FORMAT_TO_EXTENSION)}"
         )
     return extension
+
+
+def with_encoder(doc: dict, preset_name: str, encoder: str) -> dict:
+    """A deep copy of *doc* whose preset *preset_name* uses *encoder*.
+
+    Used to turn a virtual encoder name (``svt_av1_hdr``) back into the real
+    one the mapped HandBrake binary knows (``svt_av1``). The caller's document
+    is never modified, and no other preset in it is touched.
+    """
+    out = copy.deepcopy(doc)
+    find_preset(out, preset_name)["VideoEncoder"] = encoder
+    return out

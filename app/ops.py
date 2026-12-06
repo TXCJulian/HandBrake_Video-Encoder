@@ -6,7 +6,7 @@ import os
 import secrets
 import tempfile
 
-from app import config
+from app import config, encoder_map
 from app.handbrake_runner import (
     HandBrakeError,
     build_encode_command,
@@ -20,7 +20,13 @@ from app.paths import (
     derive_staging_path,
     validate_source_path,
 )
-from app.presets import PresetError, find_preset, preset_encoder, preset_extension
+from app.presets import (
+    PresetError,
+    find_preset,
+    preset_encoder,
+    preset_extension,
+    with_encoder,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +44,15 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
     src = validate_source_path(req.source_path)
     preset = find_preset(req.preset_json, req.preset_name)
     encoder = preset_encoder(preset)
+    # A virtual encoder (svt_av1_hdr) runs on its own HandBrake build, which
+    # only knows the real name (svt_av1): hand that build a copy of the
+    # document with the name translated. Stock encoders pass through as-is.
+    target = encoder_map.resolve(encoder)
+    document = (
+        req.preset_json
+        if target.encoder == encoder
+        else with_encoder(req.preset_json, req.preset_name, target.encoder)
+    )
     extension = preset_extension(preset)
     dst = derive_output_path(src, job.id, extension)
 
@@ -111,10 +126,12 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
         # PermissionError on Windows (an OSError, silently swallowed by the
         # existing handler) and the temp file leaks.
         try:
-            json.dump(req.preset_json, handle)
+            json.dump(document, handle)
         finally:
             handle.close()
-        cmd = build_encode_command(src, staging, handle.name, req.preset_name)
+        cmd = build_encode_command(
+            src, staging, handle.name, req.preset_name, binary=target.binary
+        )
         try:
             run_encode(
                 cmd,

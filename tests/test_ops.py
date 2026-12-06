@@ -276,3 +276,86 @@ def test_a_failed_encode_leaves_no_staging_or_published_file(source, monkeypatch
         ))
     leftovers = [p for p in os.listdir(str(source.parent)) if p.startswith(".hbenc-")]
     assert leftovers == []
+
+
+# --- virtual encoders ---------------------------------------------------------
+
+HDR_BIN = "/usr/local/bin/HandBrakeCLI-hdr"
+
+HDR_DOC = {
+    "PresetList": [
+        {
+            "Folder": True,
+            "PresetName": "Mine",
+            "ChildrenArray": [
+                {"PresetName": "HDR", "VideoEncoder": "svt_av1_hdr_10bit", "FileFormat": "av_mkv"},
+                {"PresetName": "Other", "VideoEncoder": "svt_av1_hdr_10bit", "FileFormat": "av_mkv"},
+            ],
+        }
+    ]
+}
+
+
+@pytest.fixture
+def hdr_map(tmp_path, monkeypatch):
+    from app import encoder_map
+
+    path = tmp_path / "encoders.json"
+    path.write_text(json.dumps({
+        "schema": 1,
+        "virtual_encoders": {
+            "svt_av1_hdr": {"binary": HDR_BIN, "encoder": "svt_av1"},
+            "svt_av1_hdr_10bit": {"binary": HDR_BIN, "encoder": "svt_av1_10bit"},
+        },
+    }))
+    monkeypatch.setattr(ops.config, "ENCODER_MAP_PATH", str(path))
+    encoder_map.reset_cache()
+
+
+def _capture(seen):
+    def fake_run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+        seen["cmd"] = cmd
+        preset_file = cmd[cmd.index("--preset-import-file") + 1]
+        seen["content"] = json.loads(open(preset_file).read())
+
+    return fake_run
+
+
+def test_virtual_encoder_runs_hdr_binary_with_real_name(source, hdr_map, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(ops, "run_encode", _capture(seen))
+    ops.run_encode_job(Job(id="abc123"), EncodeRequest(
+        source_path=str(source), preset_json=HDR_DOC, preset_name="HDR"
+    ))
+    assert seen["cmd"][0] == HDR_BIN
+    leaves = seen["content"]["PresetList"][0]["ChildrenArray"]
+    assert leaves[0]["VideoEncoder"] == "svt_av1_10bit"
+    assert leaves[1]["VideoEncoder"] == "svt_av1_hdr_10bit"
+
+
+def test_rewrite_leaves_request_document_untouched(source, hdr_map, monkeypatch):
+    import copy
+
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    req = EncodeRequest(source_path=str(source), preset_json=copy.deepcopy(HDR_DOC), preset_name="HDR")
+    ops.run_encode_job(Job(id="abc123"), req)
+    assert req.preset_json == HDR_DOC
+
+
+def test_stock_preset_argv_is_unchanged(source, hdr_map, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(ops, "run_encode", _capture(seen))
+    ops.run_encode_job(Job(id="abc123"), EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ))
+    assert seen["cmd"][0] == ops.config.HANDBRAKE_BIN
+    assert seen["content"] == PRESET_DOC
+
+
+def test_encoder_used_reports_virtual_name(source, hdr_map, monkeypatch):
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    job = Job(id="abc123")
+    ops.run_encode_job(job, EncodeRequest(
+        source_path=str(source), preset_json=HDR_DOC, preset_name="HDR"
+    ))
+    assert job.encoder_used == "svt_av1_hdr_10bit"

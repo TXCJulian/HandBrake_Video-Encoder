@@ -58,9 +58,12 @@ class HandBrakeError(RuntimeError):
 
 
 def build_encode_command(
-    src: str, dst: str, preset_file: str, preset_name: str
+    src: str, dst: str, preset_file: str, preset_name: str, binary: str | None = None
 ) -> list[str]:
     """Argv for a preset-driven encode.
+
+    *binary* is the HandBrakeCLI build to run (``app.encoder_map`` picks it);
+    ``None`` means the stock one.
 
     Pure and argv-only: every value is a separate list element, so a preset
     name is never re-parsed as a flag no matter what it contains. This is
@@ -68,7 +71,7 @@ def build_encode_command(
     while accepting no HandBrake arguments at all.
     """
     return [
-        *_handbrake_cmd(),
+        *([binary] if binary else _handbrake_cmd()),
         "--json",
         "--preset-import-file",
         preset_file,
@@ -301,21 +304,25 @@ def run_encode(
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
-@functools.lru_cache(maxsize=1)
-def handbrake_info() -> dict:
-    """Describe the HandBrakeCLI binary: whether it runs, and its version.
+@functools.lru_cache(maxsize=4)
+def handbrake_info(binary: str | None = None) -> dict:
+    """Describe a HandBrakeCLI binary: whether it runs, and its version.
+
+    *binary* defaults to the stock build; the SVT-AV1-HDR build is described
+    by passing its path.
 
     Cached for the process lifetime — the binary cannot change under a
     running container. Never raises: being on PATH is not the same as being
     runnable (a wrong-architecture binary resolves fine then fails to exec),
     so an unrunnable binary is reported as ``available: False``.
     """
-    path = shutil.which(config.HANDBRAKE_BIN)
+    binary = binary or config.HANDBRAKE_BIN
+    path = shutil.which(binary)
     if path is None:
         return {"available": False, "version": "", "path": ""}
     try:
         result = subprocess.run(
-            [config.HANDBRAKE_BIN, "--version"],
+            [binary, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
