@@ -52,7 +52,7 @@ class Job:
     all fields (by ``GET /jobs/{id}``) are safe *because* of the
     single-writer invariant; do not add a second writer without revisiting
     it. ``_claim`` and ``submit`` are the two exceptions that write ``status``
-    under ``JobManager._lock`` — both do so before the job has (or, for
+    (and, in ``_claim``'s case, ``started_at``) under ``JobManager._lock`` — both do so before the job has (or, for
     submit's synthetic FAILED case, ever will have) a worker thread touching
     it, so there is no second concurrent writer at that point either.
     """
@@ -67,6 +67,8 @@ class Job:
     output_path: str | None = None
     encoder_used: str | None = None
     created_at: float = field(default_factory=time.time)
+    # When a worker claimed the job: the encode itself, not time spent queued.
+    started_at: float | None = None
     finished_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
@@ -88,6 +90,9 @@ class Job:
             or time.monotonic() - self.eta_updated_at > _ETA_MAX_AGE_SECONDS
         ):
             eta = None
+        encode_seconds = None
+        if self.started_at is not None and self.finished_at is not None:
+            encode_seconds = round(self.finished_at - self.started_at)
         return {
             "job_id": self.id,
             "status": self.status.value,
@@ -98,7 +103,9 @@ class Job:
             "output_path": self.output_path,
             "encoder_used": self.encoder_used,
             "created_at": self.created_at,
+            "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "encode_seconds": encode_seconds,
         }
 
 
@@ -245,6 +252,7 @@ class JobManager:
         with self._lock:
             if job.cancel_event.is_set():
                 return False
+            job.started_at = time.time()
             job.status = JobStatus.RUNNING
             return True
 
