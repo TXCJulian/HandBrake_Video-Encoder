@@ -129,7 +129,7 @@ For the shared-media model, set `PGID=2000` and `UMASK=002`; `entrypoint.sh` app
 | --- | --- | --- |
 | `GET` | `/health` | Status, HandBrake version, probed encoders (including available virtual ones) and their supported speed presets, best-effort GPU model, allowed roots. Also `virtual_encoders` (virtual name → real encoder), `handbrake_hdr_available`, `handbrake_hdr_version` and `svt_av1_hdr_version` for the SVT-AV1-HDR build. |
 | `POST` | `/jobs` | Queue an encode. `202` with `{"job_id": "..."}`. |
-| `GET` | `/jobs/{id}` | Status, progress, `eta_seconds`, `encode_seconds`, `output_path`, encoder used, error. |
+| `GET` | `/jobs/{id}` | Status, progress, `eta_seconds`, `started_at`, `encode_seconds`, `output_path`, encoder used, error. |
 | `DELETE` | `/jobs/{id}` | Cancel if running, then delete. |
 
 `eta_seconds` reports HandBrake's estimated remaining encoding time for a running

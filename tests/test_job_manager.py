@@ -233,8 +233,13 @@ def test_encode_seconds_is_null_until_finished_and_for_never_started_jobs():
     job = Job(id="abc")
     assert job.to_dict()["encode_seconds"] is None  # queued
     job.started_at = 100.0
+    job.status = JobStatus.RUNNING
     assert job.to_dict()["encode_seconds"] is None  # running
+    # _worker writes finished_at before the terminal status; a reader in
+    # that window must still see a running job without a duration.
     job.finished_at = 160.4
+    assert job.to_dict()["encode_seconds"] is None
+    job.status = JobStatus.COMPLETED
     assert job.to_dict()["encode_seconds"] == 60
     never = Job(id="x", finished_at=200.0, status=JobStatus.CANCELLED)
     assert never.to_dict()["encode_seconds"] is None

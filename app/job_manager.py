@@ -90,8 +90,15 @@ class Job:
             or time.monotonic() - self.eta_updated_at > _ETA_MAX_AGE_SECONDS
         ):
             eta = None
+        # Gated on a terminal status, not just finished_at: _worker writes
+        # finished_at *before* the status, so a reader in between would
+        # otherwise see a RUNNING job that already reports a duration.
         encode_seconds = None
-        if self.started_at is not None and self.finished_at is not None:
+        if (
+            self.status in _TERMINAL
+            and self.started_at is not None
+            and self.finished_at is not None
+        ):
             encode_seconds = round(self.finished_at - self.started_at)
         return {
             "job_id": self.id,
