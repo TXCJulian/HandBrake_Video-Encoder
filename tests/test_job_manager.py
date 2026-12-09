@@ -214,6 +214,37 @@ def test_to_dict_exposes_the_client_contract():
     assert data["progress"] == 0.0
 
 
+def test_completed_job_reports_encode_seconds_from_claim_to_finish():
+    manager = JobManager(workers=1, ttl_seconds=3600)
+    manager.start()
+    try:
+        job = manager.submit(lambda j: time.sleep(0.05))
+        assert _wait_for(lambda: job.status is JobStatus.COMPLETED)
+        assert job.started_at is not None
+        assert job.started_at >= job.created_at
+        data = job.to_dict()
+        assert data["started_at"] == job.started_at
+        assert data["encode_seconds"] == round(job.finished_at - job.started_at)
+    finally:
+        manager.shutdown()
+
+
+def test_encode_seconds_is_null_until_finished_and_for_never_started_jobs():
+    job = Job(id="abc")
+    assert job.to_dict()["encode_seconds"] is None  # queued
+    job.started_at = 100.0
+    job.status = JobStatus.RUNNING
+    assert job.to_dict()["encode_seconds"] is None  # running
+    # _worker writes finished_at before the terminal status; a reader in
+    # that window must still see a running job without a duration.
+    job.finished_at = 160.4
+    assert job.to_dict()["encode_seconds"] is None
+    job.status = JobStatus.COMPLETED
+    assert job.to_dict()["encode_seconds"] == 60
+    never = Job(id="x", finished_at=200.0, status=JobStatus.CANCELLED)
+    assert never.to_dict()["encode_seconds"] is None
+
+
 # ---- queue bound -----------------------------------------------------------
 #
 # Unbounded submission is a self-inflicted outage even without an attacker: a
