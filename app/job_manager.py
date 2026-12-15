@@ -71,6 +71,10 @@ class Job:
     started_at: float | None = None
     finished_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    error_code: str | None = None
+    # Persisted by the job store, but not client-facing (so not in to_dict).
+    staging_path: str | None = None
+    has_log: bool = False
 
     def set_eta(self, seconds: int | None) -> None:
         self.eta_seconds = seconds
@@ -107,6 +111,8 @@ class Job:
             "eta_seconds": eta,
             "message": self.message,
             "error": self.error,
+            "error_code": self.error_code,
+            "has_log": self.has_log,
             "output_path": self.output_path,
             "encoder_used": self.encoder_used,
             "created_at": self.created_at,
