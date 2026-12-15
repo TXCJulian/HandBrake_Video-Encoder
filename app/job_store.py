@@ -88,7 +88,7 @@ class JobStore:
                 with open(os.path.join(folder, _JOB_FILE), encoding="utf-8") as fh:
                     data = json.load(fh)
                 job = Job(
-                    id=data.get("job_id") or name,
+                    id=name,  # the folder is the identity, never the file contents
                     status=JobStatus(data.get("status", JobStatus.QUEUED.value)),
                 )
                 for key in _PLAIN_FIELDS:

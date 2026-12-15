@@ -15,6 +15,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
 from app import config
+from app.paths import OUTPUT_PREFIX
 from app.handbrake_runner import HandBrakeCancelled
 
 if TYPE_CHECKING:
@@ -189,6 +190,15 @@ class JobManager:
         job.error_code = "interrupted"
         job.status = JobStatus.FAILED
 
+    @staticmethod
+    def _is_own_staging(path: object, job_id: str) -> bool:
+        """True only for a ``.hbenc-<id>-<token>.<ext>`` file name, which is
+        what ``derive_staging_path`` produces. Anything else read from a
+        job record is not ours to delete."""
+        if not isinstance(path, str):
+            return False
+        return os.path.basename(path).startswith(f"{OUTPUT_PREFIX}{job_id}-")
+
     def recover(self) -> int:
         """Load persisted jobs; call before :meth:`start`.
 
@@ -200,13 +210,18 @@ class JobManager:
         for job in self.store.load_all():
             if job.status not in _TERMINAL:
                 interrupted += 1
-                if job.staging_path and os.path.lexists(job.staging_path):
+                staging = job.staging_path
+                if staging and not self._is_own_staging(staging, job.id):
+                    logger.warning(
+                        "Ignoring staging path of unexpected shape for %s: %r",
+                        job.id,
+                        staging,
+                    )
+                elif staging and os.path.lexists(staging):
                     try:
-                        os.remove(job.staging_path)
+                        os.remove(staging)
                     except OSError:
-                        logger.warning(
-                            "Could not remove staging file %s", job.staging_path
-                        )
+                        logger.warning("Could not remove staging file %s", staging)
                 self._mark_interrupted(job)
             with self._lock:
                 self._jobs[job.id] = job

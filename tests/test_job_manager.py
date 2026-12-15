@@ -382,7 +382,7 @@ def test_failed_job_persists_error_code_from_exception(tmp_path):
 
 def test_recover_marks_running_and_queued_interrupted_and_removes_staging(tmp_path):
     root = str(tmp_path)
-    staging = tmp_path / "out.mkv.part"
+    staging = tmp_path / ".hbenc-a-0123abcd.mkv"
     staging.write_bytes(b"x")
     _write_job(root, "a", status="running", staging_path=str(staging))
     _write_job(root, "b", status="queued")
@@ -398,6 +398,33 @@ def test_recover_marks_running_and_queued_interrupted_and_removes_staging(tmp_pa
     on_disk = {j.id: j for j in JobStore(root).load_all()}
     assert on_disk["a"].status is JobStatus.FAILED
     assert on_disk["a"].error_code == "interrupted"
+
+
+def test_recover_ignores_staging_path_of_the_wrong_shape(tmp_path):
+    root = str(tmp_path)
+    victim = tmp_path / "Film.mkv"
+    victim.write_bytes(b"precious")
+    other = tmp_path / ".hbenc-other-0123abcd.mkv"
+    other.write_bytes(b"x")
+    _write_job(root, "a", status="running", staging_path=str(victim))
+    _write_job(root, "b", status="running", staging_path=str(other))
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    assert manager.recover() == 2
+    assert victim.exists() and other.exists()
+
+
+def test_job_id_comes_from_the_folder_name_not_job_json(tmp_path):
+    root = str(tmp_path)
+    folder = _write_job(root, "real")
+    with open(os.path.join(folder, "job.json"), "w", encoding="utf-8") as fh:
+        json.dump({"job_id": "../evil", "status": "completed",
+                   "finished_at": time.time()}, fh)
+    jobs = JobStore(root).load_all()
+    assert [j.id for j in jobs] == ["real"]
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert manager.delete("real")
+    assert not os.path.exists(os.path.join(root, "jobs", "real"))
 
 
 def test_recover_keeps_terminal_jobs_collectable(tmp_path):
