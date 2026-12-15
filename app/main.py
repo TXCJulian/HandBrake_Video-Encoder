@@ -49,6 +49,9 @@ async def lifespan(_app: FastAPI):
             "ENCODER_ALLOWED_ROOTS is empty - every request will be rejected with "
             "403 path_not_allowed. /health reports 'degraded' until it is set."
         )
+    interrupted = manager.recover()
+    if interrupted:
+        logger.warning("Marked %d job(s) interrupted by the restart", interrupted)
     manager.start()
     threading.Thread(target=encoders.available_encoders, daemon=True).start()
     stop = threading.Event()

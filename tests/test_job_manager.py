@@ -320,3 +320,147 @@ def test_eta_expires_if_handbrake_stops_reporting(monkeypatch):
     assert job.to_dict()["eta_seconds"] is None
     job.set_eta(80)
     assert job.to_dict()["eta_seconds"] == 80
+
+
+# --- persistence ---------------------------------------------------------
+
+import json
+import os
+
+from app.job_store import JobStore
+
+
+def _write_job(root, job_id, **fields):
+    folder = os.path.join(root, "jobs", job_id)
+    os.makedirs(folder, exist_ok=True)
+    data = {"job_id": job_id, "status": "queued", "created_at": time.time()}
+    data.update(fields)
+    with open(os.path.join(folder, "job.json"), "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    return folder
+
+
+def test_transitions_are_persisted(tmp_path):
+    root = str(tmp_path)
+    store = JobStore(root)
+    manager = JobManager(workers=1, ttl_seconds=3600, store=store)
+    seen = []
+
+    def fn(j):
+        with open(store.job_dir(j.id) + "/job.json", encoding="utf-8") as fh:
+            seen.append(json.load(fh)["status"])
+
+    manager.start()
+    try:
+        job = manager.submit(fn)
+        assert _wait_for(lambda: job.status is JobStatus.COMPLETED)
+    finally:
+        manager.shutdown()
+    assert seen == ["running"]
+    reloaded = {j.id: j for j in JobStore(root).load_all()}
+    assert reloaded[job.id].status is JobStatus.COMPLETED
+    assert reloaded[job.id].finished_at is not None
+
+
+def test_failed_job_persists_error_code_from_exception(tmp_path):
+    store = JobStore(str(tmp_path))
+    manager = JobManager(workers=1, ttl_seconds=3600, store=store)
+    manager.start()
+    try:
+        def boom(_j):
+            exc = RuntimeError("x")
+            exc.error_code = "oom"
+            raise exc
+
+        job = manager.submit(boom)
+        assert _wait_for(lambda: job.status is JobStatus.FAILED)
+    finally:
+        manager.shutdown()
+    assert job.error_code == "oom"
+    assert store.load_all()[0].error_code == "oom"
+
+
+def test_recover_marks_running_and_queued_interrupted_and_removes_staging(tmp_path):
+    root = str(tmp_path)
+    staging = tmp_path / "out.mkv.part"
+    staging.write_bytes(b"x")
+    _write_job(root, "a", status="running", staging_path=str(staging))
+    _write_job(root, "b", status="queued")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    assert manager.recover() == 2
+    assert not staging.exists()
+    for jid in ("a", "b"):
+        job = manager.get(jid)
+        assert job.status is JobStatus.FAILED
+        assert job.error_code == "interrupted"
+        assert job.error == "Encoder restarted during this job"
+        assert job.finished_at is not None
+    on_disk = {j.id: j for j in JobStore(root).load_all()}
+    assert on_disk["a"].status is JobStatus.FAILED
+    assert on_disk["a"].error_code == "interrupted"
+
+
+def test_recover_keeps_terminal_jobs_collectable(tmp_path):
+    root = str(tmp_path)
+    _write_job(root, "done", status="completed", finished_at=time.time(),
+               output_path="/m/x.mkv")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    assert manager.recover() == 0
+    job = manager.get("done")
+    assert job.status is JobStatus.COMPLETED
+    assert job.output_path == "/m/x.mkv"
+
+
+def test_ttl_counts_from_persisted_finished_at(tmp_path):
+    root = str(tmp_path)
+    folder = _write_job(root, "old", status="completed",
+                        finished_at=time.time() - 7200)
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert manager.sweep() == 1
+    assert not os.path.exists(folder)
+    assert manager.get("old") is None
+
+
+def test_delete_removes_job_folder(tmp_path):
+    store = JobStore(str(tmp_path))
+    manager = JobManager(workers=1, ttl_seconds=3600, store=store)
+    manager.start()
+    try:
+        job = manager.submit(lambda j: None)
+        assert _wait_for(lambda: job.status is JobStatus.COMPLETED)
+        assert os.path.isdir(store.job_dir(job.id))
+        assert manager.delete(job.id)
+    finally:
+        manager.shutdown()
+    assert not os.path.exists(store.job_dir(job.id))
+
+
+def test_recover_loads_job_json_with_missing_keys(tmp_path):
+    root = str(tmp_path)
+    folder = os.path.join(root, "jobs", "m")
+    os.makedirs(folder)
+    with open(os.path.join(folder, "job.json"), "w") as fh:
+        json.dump({"job_id": "m", "status": "completed", "finished_at": time.time(),
+                   "future_key": 1}, fh)
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    job = manager.get("m")
+    assert job.status is JobStatus.COMPLETED
+    assert job.error_code is None and job.staging_path is None
+
+
+def test_save_failure_does_not_fail_the_job(tmp_path):
+    store = JobStore(str(tmp_path))
+    manager = JobManager(workers=1, ttl_seconds=3600, store=store)
+
+    def broken(_job):
+        raise OSError("disk full")
+
+    store.save = broken
+    manager.start()
+    try:
+        job = manager.submit(lambda j: None)
+        assert _wait_for(lambda: job.status is JobStatus.COMPLETED)
+    finally:
+        manager.shutdown()

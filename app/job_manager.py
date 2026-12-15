@@ -5,16 +5,20 @@ enforces a limit on concurrent encode sessions.
 """
 
 import logging
+import os
 import queue
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from app import config
 from app.handbrake_runner import HandBrakeCancelled
+
+if TYPE_CHECKING:
+    from app.job_store import JobStore
 
 logger = logging.getLogger(__name__)
 
@@ -128,10 +132,17 @@ class JobManager:
         workers: int | None = None,
         ttl_seconds: int | None = None,
         max_queue: int | None = None,
+        store: "JobStore | None" = None,
     ):
         self._workers = workers if workers is not None else config.WORKERS
         self._ttl = ttl_seconds if ttl_seconds is not None else config.JOB_TTL_SECONDS
         self._max_queue = max_queue if max_queue is not None else config.MAX_QUEUE
+        if store is None:
+            # Imported here: job_store imports Job/JobStatus from this module.
+            from app.job_store import JobStore
+
+            store = JobStore(config.DATA_DIR)
+        self.store = store
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         # Deliberately unbounded, with the limit enforced by _pending in
@@ -146,6 +157,53 @@ class JobManager:
         self._pending = 0
         self._threads: list[threading.Thread] = []
         self._running = False
+
+    def _persist(self, job: Job) -> None:
+        """Write *job* to the store; never raises.
+
+        Runs under ``_lock`` and only for jobs still registered, so a
+        ``delete()``/``sweep()`` cannot be undone by a worker re-creating the
+        folder of a job that was removed while it ran. A disk error is
+        logged: it must not kill the worker or fail a finished job.
+        """
+        try:
+            with self._lock:
+                if self._jobs.get(job.id) is not job:
+                    return
+                job.has_log = os.path.exists(self.store.log_path(job.id))
+                self.store.save(job)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not persist job %s", job.id)
+
+    def recover(self) -> int:
+        """Load persisted jobs; call before :meth:`start`.
+
+        Jobs that were queued or running when the previous process died can
+        never finish: mark them failed (``interrupted``) and drop their
+        partial staging file. Returns how many were interrupted.
+        """
+        interrupted = 0
+        for job in self.store.load_all():
+            if job.status not in _TERMINAL:
+                interrupted += 1
+                if job.staging_path and os.path.lexists(job.staging_path):
+                    try:
+                        os.remove(job.staging_path)
+                    except OSError:
+                        logger.warning(
+                            "Could not remove staging file %s", job.staging_path
+                        )
+                job.finished_at = time.time()
+                job.error = "Encoder restarted during this job"
+                job.error_code = "interrupted"
+                job.status = JobStatus.FAILED
+            with self._lock:
+                self._jobs[job.id] = job
+            if job.status is JobStatus.FAILED and job.error_code == "interrupted":
+                self._persist(job)
+            else:
+                job.has_log = os.path.exists(self.store.log_path(job.id))
+        return interrupted
 
     def start(self) -> None:
         if self._running:
@@ -214,6 +272,7 @@ class JobManager:
                 )
             self._pending += 1
             self._jobs[job.id] = job
+        self._persist(job)
         self._queue.put((job, fn))
         return job
 
@@ -224,15 +283,16 @@ class JobManager:
     def delete(self, job_id: str) -> bool:
         """Remove a job, cancelling it first if it is still running.
 
-        No directory cleanup is needed: this service writes a single output
-        file beside the source, and the job function removes its own partial
-        on cancellation or failure.
+        Removes the job's folder (record and log). The published output
+        beside the source is never touched; the job function removes its own
+        partial on cancellation or failure.
         """
         with self._lock:
             job = self._jobs.pop(job_id, None)
             if job is None:
                 return False
             job.cancel_event.set()
+            self.store.delete(job_id)
         return True
 
     def sweep(self) -> int:
@@ -254,6 +314,7 @@ class JobManager:
                     expired.append(job_id)
             for job_id in expired:
                 self._jobs.pop(job_id, None)
+                self.store.delete(job_id)
         return len(expired)
 
     def _claim(self, job: Job) -> bool:
@@ -267,7 +328,8 @@ class JobManager:
                 return False
             job.started_at = time.time()
             job.status = JobStatus.RUNNING
-            return True
+        self._persist(job)
+        return True
 
     def _worker(self) -> None:
         while True:
@@ -284,17 +346,21 @@ class JobManager:
                 # terminal status also observes a populated finished_at.
                 job.finished_at = time.time()
                 job.status = JobStatus.CANCELLED
+                self._persist(job)
                 continue
             try:
                 fn(job)
             except HandBrakeCancelled:
                 job.finished_at = time.time()
                 job.status = JobStatus.CANCELLED
+                self._persist(job)
             except Exception as exc:  # noqa: BLE001 - surfaced to the client
                 logger.exception("Job %s failed", job.id)
                 job.finished_at = time.time()
                 job.error = str(exc)
+                job.error_code = getattr(exc, "error_code", None)
                 job.status = JobStatus.FAILED
+                self._persist(job)
             except BaseException as exc:
                 # SystemExit/KeyboardInterrupt/etc. would otherwise propagate
                 # out of _worker and silently kill this thread — with the
@@ -305,12 +371,15 @@ class JobManager:
                 logger.exception("Job %s failed with BaseException", job.id)
                 job.finished_at = time.time()
                 job.error = str(exc)
+                job.error_code = getattr(exc, "error_code", None)
                 job.status = JobStatus.FAILED
+                self._persist(job)
                 raise
             else:
                 job.finished_at = time.time()
                 job.progress = 100.0
                 job.status = JobStatus.COMPLETED
+                self._persist(job)
 
 
 manager = JobManager()
