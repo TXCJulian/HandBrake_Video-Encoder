@@ -464,3 +464,66 @@ def test_save_failure_does_not_fail_the_job(tmp_path):
         assert _wait_for(lambda: job.status is JobStatus.COMPLETED)
     finally:
         manager.shutdown()
+
+
+def _assert_interrupted(j):
+    assert j.status is JobStatus.FAILED
+    assert j.error_code == "interrupted"
+    assert j.error == "Encoder restarted during this job"
+    assert j.finished_at is not None
+
+
+def test_shutdown_records_running_and_queued_jobs_as_interrupted(tmp_path):
+    root = str(tmp_path)
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.start()
+    started = threading.Event()
+
+    def blocker(j):
+        started.set()
+        j.cancel_event.wait(10)
+        raise HandBrakeCancelled()
+
+    running = manager.submit(blocker)
+    assert started.wait(5)
+    queued = manager.submit(lambda j: None)
+    manager.shutdown()
+    on_disk = {j.id: j for j in JobStore(root).load_all()}
+    _assert_interrupted(on_disk[running.id])
+    _assert_interrupted(on_disk[queued.id])
+
+
+def test_shutdown_interrupts_a_job_that_outlives_the_join(tmp_path):
+    root = str(tmp_path)
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.start()
+    started, release = threading.Event(), threading.Event()
+
+    def stubborn(_j):
+        started.set()
+        release.wait(10)
+
+    job = manager.submit(stubborn)
+    assert started.wait(5)
+    manager.shutdown()
+    try:
+        _assert_interrupted(JobStore(root).load_all()[0])
+    finally:
+        release.set()
+
+
+def test_delete_still_yields_cancelled_not_interrupted(tmp_path):
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(str(tmp_path)))
+    manager.start()
+    started = threading.Event()
+
+    def blocker(j):
+        started.set()
+        j.cancel_event.wait(10)
+        raise HandBrakeCancelled()
+
+    job = manager.submit(blocker)
+    assert started.wait(5)
+    manager.delete(job.id)
+    assert _wait_for(lambda: job.status is JobStatus.CANCELLED)
+    manager.shutdown()

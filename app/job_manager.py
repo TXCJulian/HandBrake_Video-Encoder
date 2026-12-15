@@ -10,7 +10,7 @@ import queue
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
@@ -33,6 +33,7 @@ class JobStatus(str, Enum):
 
 _TERMINAL = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
 _ETA_MAX_AGE_SECONDS = 30
+_INTERRUPTED_MESSAGE = "Encoder restarted during this job"
 
 
 class QueueFull(RuntimeError):
@@ -157,6 +158,7 @@ class JobManager:
         self._pending = 0
         self._threads: list[threading.Thread] = []
         self._running = False
+        self._shutting_down = False
 
     def _persist(self, job: Job) -> None:
         """Write *job* to the store; never raises.
@@ -174,6 +176,14 @@ class JobManager:
                 self.store.save(job)
         except Exception:  # noqa: BLE001
             logger.exception("Could not persist job %s", job.id)
+
+    @staticmethod
+    def _mark_interrupted(job: Job) -> None:
+        # finished_at before status, as everywhere else.
+        job.finished_at = time.time()
+        job.error = _INTERRUPTED_MESSAGE
+        job.error_code = "interrupted"
+        job.status = JobStatus.FAILED
 
     def recover(self) -> int:
         """Load persisted jobs; call before :meth:`start`.
@@ -193,10 +203,7 @@ class JobManager:
                         logger.warning(
                             "Could not remove staging file %s", job.staging_path
                         )
-                job.finished_at = time.time()
-                job.error = "Encoder restarted during this job"
-                job.error_code = "interrupted"
-                job.status = JobStatus.FAILED
+                self._mark_interrupted(job)
             with self._lock:
                 self._jobs[job.id] = job
             if job.status is JobStatus.FAILED and job.error_code == "interrupted":
@@ -236,6 +243,7 @@ class JobManager:
         """
         with self._lock:
             self._running = False
+            self._shutting_down = True
             pending = [j for j in self._jobs.values() if j.status not in _TERMINAL]
         for job in pending:
             job.cancel_event.set()
@@ -244,6 +252,21 @@ class JobManager:
         for thread in self._threads:
             thread.join(timeout=2.0)
         self._threads.clear()
+        # A worker that outlived the join may still be unwinding its encode.
+        # Record the interruption on disk from a copy (the worker stays the
+        # only writer of the live Job); a worker that finishes later also
+        # records "interrupted", so the two agree.
+        for job in pending:
+            if job.status in _TERMINAL:
+                continue
+            snapshot = replace(job)
+            self._mark_interrupted(snapshot)
+            try:
+                with self._lock:
+                    if self._jobs.get(job.id) is job:
+                        self.store.save(snapshot)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not persist job %s", job.id)
 
     def submit(self, fn: Callable[[Job], None]) -> Job:
         """Queue *fn* to run against a fresh job, unless the manager is not
@@ -344,17 +367,28 @@ class JobManager:
             if not self._claim(job):
                 # finished_at before status, so any thread observing a
                 # terminal status also observes a populated finished_at.
-                job.finished_at = time.time()
-                job.status = JobStatus.CANCELLED
+                if self._shutting_down:
+                    self._mark_interrupted(job)
+                else:
+                    job.finished_at = time.time()
+                    job.status = JobStatus.CANCELLED
                 self._persist(job)
                 continue
             try:
                 fn(job)
             except HandBrakeCancelled:
-                job.finished_at = time.time()
-                job.status = JobStatus.CANCELLED
+                if self._shutting_down:
+                    self._mark_interrupted(job)
+                else:
+                    job.finished_at = time.time()
+                    job.status = JobStatus.CANCELLED
                 self._persist(job)
             except Exception as exc:  # noqa: BLE001 - surfaced to the client
+                if self._shutting_down and job.cancel_event.is_set():
+                    # The kill at shutdown surfaced as a runner error.
+                    self._mark_interrupted(job)
+                    self._persist(job)
+                    continue
                 logger.exception("Job %s failed", job.id)
                 job.finished_at = time.time()
                 job.error = str(exc)
