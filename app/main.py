@@ -239,7 +239,9 @@ def post_job(req: EncodeRequest) -> dict:
         )
 
     try:
-        job = manager.submit(lambda j: run_encode_job(j, req))
+        job = manager.submit(
+            lambda j: run_encode_job(j, req, log_path=manager.store.log_path(j.id))
+        )
     except QueueFull as exc:
         # Transient and retryable, unlike the other 503 below: the service is
         # healthy, just saturated. Retry-After gives the renamer something to

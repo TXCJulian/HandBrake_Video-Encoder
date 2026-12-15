@@ -5,6 +5,7 @@ import logging
 import os
 import secrets
 import tempfile
+from datetime import datetime, timezone
 
 from app import config, encoder_map
 from app.handbrake_runner import (
@@ -33,13 +34,17 @@ logger = logging.getLogger(__name__)
 _CLOSED = -1
 
 
-def run_encode_job(job: Job, req: EncodeRequest) -> None:
+def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
     """Encode one file. Raises on failure; the job manager records the outcome.
 
     The source is validated a second time here even though the route already
     did it. Defence in depth: the op must be safe when invoked outside a
     route, and the gap between the route's check and the worker actually
     running is not zero.
+
+    *log_path* receives a header and then HandBrake's full stderr. Its folder
+    belongs to the job store and must already exist: it is deliberately not
+    created here, so a job deleted mid-run does not get its folder back.
     """
     src = validate_source_path(req.source_path)
     preset = find_preset(req.preset_json, req.preset_name)
@@ -133,11 +138,16 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             src, staging, handle.name, req.preset_name, binary=target.binary
         )
         try:
+            _write_log_header(
+                log_path, target.binary, target.encoder, encoder, req.preset_name, src
+            )
+            job.staging_path = staging
             run_encode(
                 cmd,
                 on_progress=lambda pct: setattr(job, "progress", pct),
                 on_eta=job.set_eta,
                 cancel_event=job.cancel_event,
+                log_path=log_path,
             )
             # samestat against the still-open descriptor, not against a stat
             # captured earlier: holding the descriptor keeps the original inode
@@ -156,6 +166,7 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             os.close(fd)
             fd = _CLOSED
             os.replace(staging, dst)
+            job.staging_path = None
         except BaseException:
             # Covers failure and cancellation alike: a partial output must
             # never be left behind for the caller to mistake for a finished
@@ -168,6 +179,7 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
                 os.close(fd)
                 fd = _CLOSED
             _remove_partial(staging)
+            job.staging_path = None
             raise
     finally:
         # Already released on the success path, just before the rename.
@@ -177,6 +189,22 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             os.unlink(handle.name)
         except OSError:
             logger.warning("Could not remove temp preset file %s", handle.name)
+
+
+def _write_log_header(
+    log_path: str, binary: str, real: str, requested: str, preset: str, src: str
+) -> None:
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    header = (
+        f"binary: {binary}\n"
+        f"encoder: {real} (requested: {requested})\n"
+        f"preset: {preset}\n"
+        f"source: {src}\n"
+        f"started: {started}\n"
+        "\n"
+    )
+    with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+        fh.write(header)
 
 
 def _remove_partial(path: str) -> None:
