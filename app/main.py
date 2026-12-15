@@ -240,7 +240,12 @@ def post_job(req: EncodeRequest) -> dict:
 
     try:
         job = manager.submit(
-            lambda j: run_encode_job(j, req, log_path=manager.store.log_path(j.id))
+            lambda j: run_encode_job(
+                j,
+                req,
+                log_path=manager.store.log_path(j.id),
+                persist=manager.persist,
+            )
         )
     except QueueFull as exc:
         # Transient and retryable, unlike the other 503 below: the service is

@@ -160,6 +160,10 @@ class JobManager:
         self._running = False
         self._shutting_down = False
 
+    def persist(self, job: Job) -> None:
+        """Save *job* now (public hook for job functions); never raises."""
+        self._persist(job)
+
     def _persist(self, job: Job) -> None:
         """Write *job* to the store; never raises.
 

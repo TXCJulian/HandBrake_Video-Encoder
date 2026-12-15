@@ -409,3 +409,29 @@ def test_staging_path_cleared_after_failure(source, monkeypatch):
             source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     assert job.staging_path is None
+
+
+def test_staging_path_is_persisted_while_running(source, tmp_path, monkeypatch):
+    import json as _json
+
+    from app.job_manager import JobManager
+    from app.job_store import JobStore
+
+    manager = JobManager(workers=1, store=JobStore(str(tmp_path / "store")))
+    job = Job(id="abc123")
+    manager._jobs[job.id] = job
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        record = os.path.join(manager.store.log_path(job.id)[: -len("handbrake.log")], "job.json")
+        seen["during"] = _json.load(open(record))["staging_path"]
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    log = manager.store.log_path(job.id)
+    os.makedirs(os.path.dirname(log))
+    ops.run_encode_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=log, persist=manager.persist)
+    record = os.path.join(os.path.dirname(log), "job.json")
+    assert os.path.basename(seen["during"]).startswith(".hbenc-abc123")
+    assert _json.load(open(record))["staging_path"] is None

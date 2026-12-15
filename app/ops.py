@@ -5,6 +5,7 @@ import logging
 import os
 import secrets
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from app import config, encoder_map
@@ -34,7 +35,13 @@ logger = logging.getLogger(__name__)
 _CLOSED = -1
 
 
-def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
+def run_encode_job(
+    job: Job,
+    req: EncodeRequest,
+    *,
+    log_path: str,
+    persist: Callable[[Job], None] | None = None,
+) -> None:
     """Encode one file. Raises on failure; the job manager records the outcome.
 
     The source is validated a second time here even though the route already
@@ -142,6 +149,7 @@ def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
                 log_path, target.binary, target.encoder, encoder, req.preset_name, src
             )
             job.staging_path = staging
+            _persist(persist, job)
             run_encode(
                 cmd,
                 on_progress=lambda pct: setattr(job, "progress", pct),
@@ -167,6 +175,7 @@ def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
             fd = _CLOSED
             os.replace(staging, dst)
             job.staging_path = None
+            _persist(persist, job)
         except BaseException:
             # Covers failure and cancellation alike: a partial output must
             # never be left behind for the caller to mistake for a finished
@@ -180,6 +189,7 @@ def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
                 fd = _CLOSED
             _remove_partial(staging)
             job.staging_path = None
+            _persist(persist, job)
             raise
     finally:
         # Already released on the success path, just before the rename.
@@ -189,6 +199,11 @@ def run_encode_job(job: Job, req: EncodeRequest, *, log_path: str) -> None:
             os.unlink(handle.name)
         except OSError:
             logger.warning("Could not remove temp preset file %s", handle.name)
+
+
+def _persist(persist: Callable[[Job], None] | None, job: Job) -> None:
+    if persist is not None:
+        persist(job)
 
 
 def _write_log_header(

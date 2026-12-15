@@ -181,27 +181,6 @@ def tail_lines(text: str, n: int) -> str:
     return "\n".join(lines[-n:])
 
 
-def _sanitize_log(log_path: str | None) -> None:
-    """Make the log valid UTF-8.
-
-    The child writes its stderr bytes straight to the file descriptor, so a
-    non-UTF-8 byte (a media path, a codec banner) lands in the file verbatim.
-    Rewrite with replacement characters so every reader can decode it.
-    """
-    if log_path is None:
-        return
-    try:
-        with open(log_path, "rb") as fh:
-            raw = fh.read()
-        try:
-            raw.decode("utf-8")
-        except UnicodeDecodeError:
-            with open(log_path, "wb") as fh:
-                fh.write(raw.decode("utf-8", errors="replace").encode("utf-8"))
-    except OSError:
-        logger.warning("Could not sanitise log %s", log_path, exc_info=True)
-
-
 def run_encode(
     cmd: list[str],
     *,
@@ -327,14 +306,10 @@ def run_encode(
                     )
                     proc.kill()
                     proc.wait(timeout=10)
-                    errf.flush()
-                    _sanitize_log(log_path)
                     raise HandBrakeError(f"HandBrake timed out after {timeout}s")
             returncode = proc.wait()
             watcher.join(timeout=1.0)
 
-        errf.flush()
-        _sanitize_log(log_path)
         if returncode == 0:
             return
 

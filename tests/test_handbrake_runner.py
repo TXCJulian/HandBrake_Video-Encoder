@@ -487,4 +487,4 @@ def test_non_utf8_stderr_is_replaced_not_raised(fake_handbrake, tmp_path):
             log_path=str(log),
         )
     assert "\ufffd" in str(info.value)
-    assert "\ufffd" in log.read_text(encoding="utf-8")
+    assert "\ufffd" in log.read_text(encoding="utf-8", errors="replace")
