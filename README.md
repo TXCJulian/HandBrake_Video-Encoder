@@ -111,7 +111,8 @@ docker compose exec handbrake-encoder vainfo
 | --- | --- | --- |
 | `ENCODER_ALLOWED_ROOTS` | *(empty)* | Comma-separated roots. **Required** — with none set, every request is rejected with `403 path_not_allowed` and `/health` reports `degraded`. |
 | `ENCODER_WORKERS` | `1` | Concurrent encodes. Keep at 1 unless you know your NVENC session limit. |
-| `ENCODER_JOB_TTL` | `3600` | Completed-job eviction, in seconds. |
+| `ENCODER_JOB_TTL` | `3600` | Seconds after its finish time at which an uncollected terminal job (and its log) is evicted. |
+| `ENCODER_DATA_DIR` | *(unset)* | Optional. Mount a volume here to keep jobs and HandBrake logs across restarts; unset, they live in a temp dir and are lost on restart. `/health` reports `persistent` and `data_dir`. |
 | `ENCODER_MAX_QUEUE` | `100` | Jobs allowed to wait for a worker before `POST /jobs` refuses with `503 queue_full`. Bounds the backlog, not running jobs (already capped by `ENCODER_WORKERS`). Set `0` to disable. |
 | `ENCODER_MAX_BODY_BYTES` | `1000000` | Largest accepted request body. Real preset documents are a few KB. |
 | `ENCODER_GPU_NAME` | *(auto-detected)* | Optional display name for the GPU shown by `/health`; useful when the container cannot expose `nvidia-smi` or PCI information. |
@@ -129,8 +130,13 @@ For the shared-media model, set `PGID=2000` and `UMASK=002`; `entrypoint.sh` app
 | --- | --- | --- |
 | `GET` | `/health` | Status, HandBrake version, probed encoders (including available virtual ones) and their supported speed presets, best-effort GPU model, allowed roots. Also `virtual_encoders` (virtual name → real encoder), `handbrake_hdr_available`, `handbrake_hdr_version` and `svt_av1_hdr_version` for the SVT-AV1-HDR build. |
 | `POST` | `/jobs` | Queue an encode. `202` with `{"job_id": "..."}`. |
-| `GET` | `/jobs/{id}` | Status, progress, `eta_seconds`, `started_at`, `encode_seconds`, `output_path`, encoder used, error. |
+| `GET` | `/jobs/{id}` | Status, progress, `eta_seconds`, `started_at`, `encode_seconds`, `output_path`, encoder used, error, `error_code`, `has_log`. |
+| `GET` | `/jobs/{id}/log` | The job's HandBrake log as `text/plain`, also while it runs (partial). `404 log_not_found` if none. |
 | `DELETE` | `/jobs/{id}` | Cancel if running, then delete. |
+
+A job still queued or running when the service restarts is not resumed: it comes
+back as `failed` with `error_code: interrupted` (its log, if any, is kept). All
+`404` bodies from `/jobs` carry `code` and `reason`.
 
 `eta_seconds` reports HandBrake's estimated remaining encoding time for a running
 job. It is `null` while an estimate is unavailable and for queued or finished
