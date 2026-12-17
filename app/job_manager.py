@@ -7,6 +7,7 @@ enforces a limit on concurrent encode sessions.
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -15,7 +16,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Callable
 
 from app import config
-from app.paths import OUTPUT_PREFIX
+from app.paths import OUTPUT_PREFIX, is_within_allowed_roots
 from app.handbrake_runner import HandBrakeCancelled
 
 if TYPE_CHECKING:
@@ -191,13 +192,33 @@ class JobManager:
         job.status = JobStatus.FAILED
 
     @staticmethod
-    def _is_own_staging(path: object, job_id: str) -> bool:
-        """True only for a ``.hbenc-<id>-<token>.<ext>`` file name, which is
-        what ``derive_staging_path`` produces. Anything else read from a
-        job record is not ours to delete."""
-        if not isinstance(path, str):
+    def _is_own_staging(job: Job) -> bool:
+        """True only for a path ``derive_staging_path`` could have produced
+        for this job. ``job.json`` is not trusted: anything else read from a
+        job record is not ours to delete.
+
+        - absolute and already normalised (no ``..``, no relative path);
+        - named exactly ``.hbenc-<id>-<token>.<ext>``;
+        - in the same folder as the job's ``.hbenc-<id>.<ext>`` output, with
+          the same extension (both are siblings of the source);
+        - that folder, symlinks resolved, inside ``ENCODER_ALLOWED_ROOTS``,
+          which comes from the environment rather than the record.
+        """
+        staging, output = job.staging_path, job.output_path
+        if not isinstance(staging, str) or not isinstance(output, str):
             return False
-        return os.path.basename(path).startswith(f"{OUTPUT_PREFIX}{job_id}-")
+        if not os.path.isabs(staging) or os.path.normpath(staging) != staging:
+            return False
+        folder, name = os.path.split(staging)
+        match = re.fullmatch(
+            rf"{re.escape(OUTPUT_PREFIX + job.id)}-[A-Za-z0-9_-]+\.(?P<ext>[A-Za-z0-9_-]+)",
+            name,
+        )
+        if not match:
+            return False
+        if output != os.path.join(folder, f"{OUTPUT_PREFIX}{job.id}.{match['ext']}"):
+            return False
+        return is_within_allowed_roots(folder)
 
     def recover(self) -> int:
         """Load persisted jobs; call before :meth:`start`.
@@ -211,7 +232,7 @@ class JobManager:
             if job.status not in _TERMINAL:
                 interrupted += 1
                 staging = job.staging_path
-                if staging and not self._is_own_staging(staging, job.id):
+                if staging and not self._is_own_staging(job):
                     logger.warning(
                         "Ignoring staging path of unexpected shape for %s: %r",
                         job.id,

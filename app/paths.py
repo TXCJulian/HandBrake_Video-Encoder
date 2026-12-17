@@ -43,6 +43,17 @@ def _is_within(candidate: str, root: str) -> bool:
         return False
 
 
+def is_within_allowed_roots(path: str, roots: list[str] | None = None) -> bool:
+    """True when *path*, fully resolved (symlinks included), lies inside one
+    of the allowed roots. No roots configured means nothing is allowed."""
+    allowed = config.ALLOWED_ROOTS if roots is None else roots
+    try:
+        real = os.path.realpath(path)
+    except ValueError:
+        return False
+    return any(_is_within(real, os.path.realpath(root)) for root in allowed)
+
+
 def validate_source_path(path: str, roots: list[str] | None = None) -> str:
     """Resolve *path* and confirm it is a readable file inside an allowed root.
 

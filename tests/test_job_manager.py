@@ -328,6 +328,7 @@ import json
 import os
 
 from app.job_store import JobStore
+from app import config
 
 
 def _write_job(root, job_id, **fields):
@@ -380,11 +381,29 @@ def test_failed_job_persists_error_code_from_exception(tmp_path):
     assert store.load_all()[0].error_code == "oom"
 
 
-def test_recover_marks_running_and_queued_interrupted_and_removes_staging(tmp_path):
-    root = str(tmp_path)
-    staging = tmp_path / ".hbenc-a-0123abcd.mkv"
+def _media(tmp_path, monkeypatch):
+    """An allowed root holding a source folder, as in production."""
+    media = tmp_path / "media"
+    (media / "Film").mkdir(parents=True)
+    monkeypatch.setattr(config, "ALLOWED_ROOTS", [str(media)])
+    return media / "Film"
+
+
+def _running(root, job_id, folder, staging_name, output_name=None):
+    staging = folder / staging_name
+    output = folder / (output_name or f".hbenc-{job_id}.mkv")
+    _write_job(root, job_id, status="running", staging_path=str(staging),
+               output_path=str(output))
+    return staging
+
+
+def test_recover_marks_running_and_queued_interrupted_and_removes_staging(
+    tmp_path, monkeypatch
+):
+    root = str(tmp_path / "data")
+    folder = _media(tmp_path, monkeypatch)
+    staging = _running(root, "a", folder, ".hbenc-a-0123abcd.mkv")
     staging.write_bytes(b"x")
-    _write_job(root, "a", status="running", staging_path=str(staging))
     _write_job(root, "b", status="queued")
     manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
     assert manager.recover() == 2
@@ -400,17 +419,88 @@ def test_recover_marks_running_and_queued_interrupted_and_removes_staging(tmp_pa
     assert on_disk["a"].error_code == "interrupted"
 
 
-def test_recover_ignores_staging_path_of_the_wrong_shape(tmp_path):
-    root = str(tmp_path)
-    victim = tmp_path / "Film.mkv"
+def test_recover_ignores_staging_path_of_the_wrong_shape(tmp_path, monkeypatch):
+    root = str(tmp_path / "data")
+    folder = _media(tmp_path, monkeypatch)
+    victim = folder / "Film.mkv"
     victim.write_bytes(b"precious")
-    other = tmp_path / ".hbenc-other-0123abcd.mkv"
+    other = folder / ".hbenc-other-0123abcd.mkv"
     other.write_bytes(b"x")
-    _write_job(root, "a", status="running", staging_path=str(victim))
-    _write_job(root, "b", status="running", staging_path=str(other))
+    trailing = folder / ".hbenc-c-0123abcd.mkv.bak"
+    trailing.write_bytes(b"x")
+    published = folder / ".hbenc-d.mkv"
+    published.write_bytes(b"x")
+    _running(root, "a", folder, "Film.mkv")
+    _running(root, "b", folder, ".hbenc-other-0123abcd.mkv")
+    _running(root, "c", folder, ".hbenc-c-0123abcd.mkv.bak")
+    _running(root, "d", folder, ".hbenc-d.mkv")
     manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
-    assert manager.recover() == 2
-    assert victim.exists() and other.exists()
+    assert manager.recover() == 4
+    for path in (victim, other, trailing, published):
+        assert path.exists()
+
+
+def test_recover_keeps_staging_outside_the_allowed_roots(tmp_path, monkeypatch):
+    root = str(tmp_path / "data")
+    _media(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    staging = _running(root, "a", elsewhere, ".hbenc-a-0123abcd.mkv")
+    staging.write_bytes(b"precious")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert staging.exists()
+
+
+def test_recover_keeps_staging_outside_the_output_folder(tmp_path, monkeypatch):
+    root = str(tmp_path / "data")
+    folder = _media(tmp_path, monkeypatch)
+    other = folder.parent / "Other"
+    other.mkdir()
+    staging = other / ".hbenc-a-0123abcd.mkv"
+    staging.write_bytes(b"precious")
+    _write_job(root, "a", status="running", staging_path=str(staging),
+               output_path=str(folder / ".hbenc-a.mkv"))
+    _write_job(root, "b", status="running",
+               staging_path=str(folder / ".hbenc-b-0123abcd.mkv"))
+    (folder / ".hbenc-b-0123abcd.mkv").write_bytes(b"precious")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert staging.exists()
+    assert (folder / ".hbenc-b-0123abcd.mkv").exists()
+
+
+def test_recover_keeps_staging_with_dot_dot_or_relative_path(tmp_path, monkeypatch):
+    root = str(tmp_path / "data")
+    folder = _media(tmp_path, monkeypatch)
+    outside = tmp_path / ".hbenc-a-0123abcd.mkv"
+    outside.write_bytes(b"precious")
+    dotted = f"{folder}/../../.hbenc-a-0123abcd.mkv"
+    _write_job(root, "a", status="running", staging_path=dotted,
+               output_path=f"{folder}/../../.hbenc-a.mkv")
+    _write_job(root, "b", status="running", staging_path=".hbenc-b-0123abcd.mkv",
+               output_path=".hbenc-b.mkv")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert outside.exists()
+
+
+def test_recover_keeps_staging_behind_a_symlinked_folder(tmp_path, monkeypatch):
+    root = str(tmp_path / "data")
+    folder = _media(tmp_path, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / ".hbenc-a-0123abcd.mkv"
+    target.write_bytes(b"precious")
+    link = folder / "link"
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    _running(root, "a", link, ".hbenc-a-0123abcd.mkv")
+    manager = JobManager(workers=1, ttl_seconds=3600, store=JobStore(root))
+    manager.recover()
+    assert target.exists()
 
 
 def test_job_id_comes_from_the_folder_name_not_job_json(tmp_path):
