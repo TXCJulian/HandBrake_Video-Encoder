@@ -107,9 +107,16 @@ class JobStore:
                 for key in _PLAIN_FIELDS:
                     if key in data:
                         setattr(job, key, data[key])
-            except (OSError, ValueError, AttributeError, TypeError) as exc:
-                logger.warning("Dropping unreadable job folder %s: %s", folder, exc)
+            except (FileNotFoundError, ValueError, AttributeError, TypeError) as exc:
+                # No record, or one that can never be read back (corrupt
+                # JSON, bad status): the folder is not a job any more.
+                logger.warning("Dropping unusable job folder %s: %s", folder, exc)
                 shutil.rmtree(folder, ignore_errors=True)
+                continue
+            except OSError as exc:
+                # Possibly transient (permissions after a PUID change, a
+                # flaky volume): keep the record and its log for next start.
+                logger.warning("Skipping unreadable job folder %s: %s", folder, exc)
                 continue
             jobs.append(job)
         return jobs

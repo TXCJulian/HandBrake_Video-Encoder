@@ -93,6 +93,16 @@ def run_encode_job(
     # destination instead of writing through it.
     staging = derive_staging_path(src, job.id, extension, secrets.token_hex(8))
 
+    # Recorded before the file exists, so a crash right after the claim still
+    # leaves a record recovery can clean up from. output_path goes with it:
+    # recovery only removes a staging file that sits next to the job's own
+    # output. The path the finished file will occupy does not exist until
+    # the encode completes and is published -- callers must key off the
+    # job's terminal status, not the presence of this file.
+    job.output_path = dst
+    job.staging_path = staging
+    _persist(persist, job)
+
     # O_EXCL|O_NOFOLLOW so the claim fails rather than follows if anything at
     # all already sits there -- belt and braces, in case the staging name ever
     # becomes guessable.
@@ -114,15 +124,16 @@ def run_encode_job(
             0o666,
         )
     except OSError as exc:
+        # Not ours: whatever sits there must never be removed on our behalf.
+        # No output will ever exist either, as before this was recorded early.
+        job.staging_path = None
+        job.output_path = None
+        _persist(persist, job)
         raise PathNotAllowed(
             f"Could not claim the staging output path: {exc.strerror}"
         ) from exc
 
     job.encoder_used = encoder
-    # The path the finished file will occupy. It does not exist until the
-    # encode completes and is published -- callers must key off the job's
-    # terminal status, not the presence of this file.
-    job.output_path = dst
     job.message = "Encoding"
 
     # The preset document is written to a temp file because HandBrakeCLI can
@@ -147,10 +158,16 @@ def run_encode_job(
         )
         try:
             try:
-                os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
-                _write_log_header(
-                    log_path, target.binary, target.encoder, encoder, req.preset_name, src
-                )
+                if job.cancel_event.is_set():
+                    # Deleted between claim and here: its folder is gone, and
+                    # creating the header would bring it back as an orphan.
+                    log_path = None
+                else:
+                    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+                    _write_log_header(
+                        log_path, target.binary, target.encoder, encoder,
+                        req.preset_name, src,
+                    )
             except OSError:
                 # Logging is best-effort: never fail the encode over it.
                 logger.warning(
@@ -159,8 +176,6 @@ def run_encode_job(
                     exc_info=True,
                 )
                 log_path = None
-            job.staging_path = staging
-            _persist(persist, job)
             run_encode(
                 cmd,
                 on_progress=lambda pct: setattr(job, "progress", pct),

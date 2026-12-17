@@ -460,3 +460,70 @@ def test_missing_log_folder_is_created(source, tmp_path, monkeypatch):
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ), log_path=str(log))
     assert log.read_text(encoding="utf-8").startswith("binary: ")
+
+
+def test_cancelled_job_does_not_recreate_its_log_folder(source, tmp_path, monkeypatch):
+    """DELETE between claim and header removes the job's folder and sets the
+    cancel event: the header must not bring the folder back."""
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["log_path"] = kwargs.get("log_path")
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    log = tmp_path / "jobs" / "abc123" / "handbrake.log"
+    job = Job(id="abc123")
+    job.cancel_event.set()
+    _run_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(log))
+    assert not (tmp_path / "jobs" / "abc123").exists()
+    assert seen["log_path"] is None
+
+
+def test_staging_path_is_persisted_before_the_file_is_claimed(source, monkeypatch):
+    """A crash right after the claim must leave a record recovery can use:
+    staging and output paths are persisted before the file exists."""
+    seen: list = []
+    real_open = os.open
+
+    def spy_open(path, *a, **k):
+        if os.path.basename(str(path)).startswith(".hbenc-abc123-"):
+            seen.append(("claim", os.path.exists(path)))
+        return real_open(path, *a, **k)
+
+    def persist(job):
+        if job.staging_path and not seen:
+            seen.append(("persist", job.staging_path, job.output_path,
+                         os.path.exists(job.staging_path)))
+
+    monkeypatch.setattr(ops.os, "open", spy_open)
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    job = Job(id="abc123")
+    ops.run_encode_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=os.path.join(tempfile.mkdtemp(), "handbrake.log"), persist=persist)
+    assert seen[0][0] == "persist"
+    _, staging, output, existed = seen[0]
+    assert os.path.basename(staging).startswith(".hbenc-abc123-")
+    assert output == os.path.join(os.path.dirname(staging), ".hbenc-abc123.mkv")
+    assert existed is False
+    assert seen[1] == ("claim", False)
+
+
+def test_failed_claim_clears_the_persisted_staging_path(source, monkeypatch):
+    records: list = []
+
+    def refuse(path, *a, **k):
+        raise FileExistsError(17, "File exists")
+
+    monkeypatch.setattr(ops.os, "open", refuse)
+    job = Job(id="abc123")
+    with pytest.raises(ops.PathNotAllowed):
+        ops.run_encode_job(job, EncodeRequest(
+            source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+        ), log_path=os.path.join(tempfile.mkdtemp(), "handbrake.log"),
+            persist=lambda j: records.append(j.staging_path))
+    assert job.staging_path is None
+    assert job.output_path is None
+    assert records[-1] is None

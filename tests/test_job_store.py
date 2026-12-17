@@ -107,3 +107,32 @@ def test_cleanup_temp_removes_only_the_owned_temp_dir(tmp_path):
     configured = JobStore(str(tmp_path / "data"))
     configured.cleanup_temp()
     assert os.path.isdir(os.path.join(configured.root, "jobs"))
+
+
+def test_folder_without_job_json_is_removed(tmp_path):
+    store = JobStore(str(tmp_path))
+    orphan = os.path.join(store.root, "jobs", "orphan")
+    os.makedirs(orphan)
+    with open(os.path.join(orphan, "handbrake.log"), "w") as fh:
+        fh.write("x")
+    assert store.load_all() == []
+    assert not os.path.exists(orphan)
+
+
+def test_unreadable_job_json_is_kept_not_deleted(tmp_path, monkeypatch):
+    """A transient read error (permissions after a PUID change) must not wipe
+    the record and its log: skip the folder and keep it for next time."""
+    store = JobStore(str(tmp_path))
+    store.save(Job(id="keep", status=JobStatus.COMPLETED, finished_at=1.0))
+    real_open = open
+
+    def deny(path, *a, **k):
+        if str(path).endswith("job.json"):
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", deny)
+    assert store.load_all() == []
+    monkeypatch.undo()
+    assert os.path.isdir(store.job_dir("keep"))
+    assert [j.id for j in store.load_all()] == ["keep"]
