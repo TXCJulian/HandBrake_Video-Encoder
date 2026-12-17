@@ -35,8 +35,11 @@ _PLAIN_FIELDS = (
 
 class JobStore:
     def __init__(self, root: str | None) -> None:
+        # The temp dir this process created, if any. Never a configured root.
+        self._owned_tmp: str | None = None
         if root is None:
             self.root = tempfile.mkdtemp(prefix="hbenc-jobs-")
+            self._owned_tmp = self.root
             self.persistent = False
         else:
             self.root = root
@@ -52,6 +55,12 @@ class JobStore:
             raise RuntimeError(
                 f"ENCODER_DATA_DIR {root!r} is not writable: {exc}"
             ) from exc
+
+    def cleanup_temp(self) -> None:
+        """Best-effort removal of the temp dir created for a non-persistent
+        store. A configured ENCODER_DATA_DIR is never touched."""
+        if self._owned_tmp is not None:
+            shutil.rmtree(self._owned_tmp, ignore_errors=True)
 
     def job_dir(self, job_id: str) -> str:
         return os.path.join(self._jobs_dir, job_id)
@@ -80,7 +89,11 @@ class JobStore:
 
     def load_all(self) -> list[Job]:
         jobs: list[Job] = []
-        for name in sorted(os.listdir(self._jobs_dir)):
+        try:
+            names = sorted(os.listdir(self._jobs_dir))
+        except FileNotFoundError:
+            return jobs
+        for name in names:
             folder = os.path.join(self._jobs_dir, name)
             if not os.path.isdir(folder):
                 continue

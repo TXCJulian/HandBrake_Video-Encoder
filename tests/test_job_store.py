@@ -96,3 +96,14 @@ def test_unwritable_root_raises_naming_the_dir(tmp_path):
         JobStore(str(blocker))
 
     assert repr(str(blocker)) in str(exc.value)
+
+
+def test_cleanup_temp_removes_only_the_owned_temp_dir(tmp_path):
+    temp_store = JobStore(None)
+    root = temp_store.root
+    temp_store.cleanup_temp()
+    assert not os.path.exists(root)
+
+    configured = JobStore(str(tmp_path / "data"))
+    configured.cleanup_temp()
+    assert os.path.isdir(os.path.join(configured.root, "jobs"))

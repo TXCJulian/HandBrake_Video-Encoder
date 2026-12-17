@@ -435,3 +435,28 @@ def test_staging_path_is_persisted_while_running(source, tmp_path, monkeypatch):
     record = os.path.join(os.path.dirname(log), "job.json")
     assert os.path.basename(seen["during"]).startswith(".hbenc-abc123")
     assert _json.load(open(record))["staging_path"] is None
+
+
+def test_unwritable_log_does_not_fail_the_encode(source, tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["log_path"] = kwargs.get("log_path")
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    blocker = tmp_path / "afile"
+    blocker.write_text("x")
+    job = Job(id="abc123")
+    _run_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(blocker / "sub" / "handbrake.log"))
+    assert seen["log_path"] is None
+
+
+def test_missing_log_folder_is_created(source, tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    log = tmp_path / "missing" / "handbrake.log"
+    _run_job(Job(id="abc123"), EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(log))
+    assert log.read_text(encoding="utf-8").startswith("binary: ")

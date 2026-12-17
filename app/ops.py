@@ -50,8 +50,9 @@ def run_encode_job(
     running is not zero.
 
     *log_path* receives a header and then HandBrake's full stderr. Its folder
-    belongs to the job store and must already exist: it is deliberately not
-    created here, so a job deleted mid-run does not get its folder back.
+    belongs to the job store; it is created here if an earlier persist failed.
+    Logging is best-effort: if the header cannot be written the encode runs
+    without a log.
     """
     src = validate_source_path(req.source_path)
     preset = find_preset(req.preset_json, req.preset_name)
@@ -145,9 +146,19 @@ def run_encode_job(
             src, staging, handle.name, req.preset_name, binary=target.binary
         )
         try:
-            _write_log_header(
-                log_path, target.binary, target.encoder, encoder, req.preset_name, src
-            )
+            try:
+                os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+                _write_log_header(
+                    log_path, target.binary, target.encoder, encoder, req.preset_name, src
+                )
+            except OSError:
+                # Logging is best-effort: never fail the encode over it.
+                logger.warning(
+                    "Could not write the log header %s; encoding without a log",
+                    log_path,
+                    exc_info=True,
+                )
+                log_path = None
             job.staging_path = staging
             _persist(persist, job)
             run_encode(

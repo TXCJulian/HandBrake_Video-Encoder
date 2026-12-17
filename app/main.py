@@ -67,6 +67,7 @@ async def lifespan(_app: FastAPI):
         # path would leave that child writing an uncollected partial.
         stop.set()
         manager.shutdown()
+        manager.store.cleanup_temp()
 
 
 app = FastAPI(title="HandBrake Video Encoder", version="0.1.0", lifespan=lifespan)
