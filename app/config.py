@@ -30,6 +30,8 @@ ENCODER_MAP_PATH: str = os.getenv(
 """The base image's virtual encoder map (see ``app.encoder_map``)."""
 WORKERS: int = int(os.getenv("ENCODER_WORKERS", "1"))
 JOB_TTL_SECONDS: int = int(os.getenv("ENCODER_JOB_TTL", "3600"))
+DATA_DIR: str | None = os.getenv("ENCODER_DATA_DIR") or None
+"""Where job records and logs persist; unset keeps them in a per-process temp dir."""
 PORT: int = int(os.getenv("PORT", "3335"))
 
 MAX_QUEUE: int = int(os.getenv("ENCODER_MAX_QUEUE", "100"))

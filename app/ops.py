@@ -5,6 +5,8 @@ import logging
 import os
 import secrets
 import tempfile
+from collections.abc import Callable
+from datetime import datetime, timezone
 
 from app import config, encoder_map
 from app.handbrake_runner import (
@@ -33,13 +35,24 @@ logger = logging.getLogger(__name__)
 _CLOSED = -1
 
 
-def run_encode_job(job: Job, req: EncodeRequest) -> None:
+def run_encode_job(
+    job: Job,
+    req: EncodeRequest,
+    *,
+    log_path: str,
+    persist: Callable[[Job], None] | None = None,
+) -> None:
     """Encode one file. Raises on failure; the job manager records the outcome.
 
     The source is validated a second time here even though the route already
     did it. Defence in depth: the op must be safe when invoked outside a
     route, and the gap between the route's check and the worker actually
     running is not zero.
+
+    *log_path* receives a header and then HandBrake's full stderr. Its folder
+    belongs to the job store; it is created here if an earlier persist failed.
+    Logging is best-effort: if the header cannot be written the encode runs
+    without a log.
     """
     src = validate_source_path(req.source_path)
     preset = find_preset(req.preset_json, req.preset_name)
@@ -80,6 +93,16 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
     # destination instead of writing through it.
     staging = derive_staging_path(src, job.id, extension, secrets.token_hex(8))
 
+    # Recorded before the file exists, so a crash right after the claim still
+    # leaves a record recovery can clean up from. output_path goes with it:
+    # recovery only removes a staging file that sits next to the job's own
+    # output. The path the finished file will occupy does not exist until
+    # the encode completes and is published -- callers must key off the
+    # job's terminal status, not the presence of this file.
+    job.output_path = dst
+    job.staging_path = staging
+    _persist(persist, job)
+
     # O_EXCL|O_NOFOLLOW so the claim fails rather than follows if anything at
     # all already sits there -- belt and braces, in case the staging name ever
     # becomes guessable.
@@ -101,15 +124,16 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             0o666,
         )
     except OSError as exc:
+        # Not ours: whatever sits there must never be removed on our behalf.
+        # No output will ever exist either, as before this was recorded early.
+        job.staging_path = None
+        job.output_path = None
+        _persist(persist, job)
         raise PathNotAllowed(
             f"Could not claim the staging output path: {exc.strerror}"
         ) from exc
 
     job.encoder_used = encoder
-    # The path the finished file will occupy. It does not exist until the
-    # encode completes and is published -- callers must key off the job's
-    # terminal status, not the presence of this file.
-    job.output_path = dst
     job.message = "Encoding"
 
     # The preset document is written to a temp file because HandBrakeCLI can
@@ -133,11 +157,31 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             src, staging, handle.name, req.preset_name, binary=target.binary
         )
         try:
+            try:
+                if job.cancel_event.is_set():
+                    # Deleted between claim and here: its folder is gone, and
+                    # creating the header would bring it back as an orphan.
+                    log_path = None
+                else:
+                    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+                    _write_log_header(
+                        log_path, target.binary, target.encoder, encoder,
+                        req.preset_name, src,
+                    )
+            except OSError:
+                # Logging is best-effort: never fail the encode over it.
+                logger.warning(
+                    "Could not write the log header %s; encoding without a log",
+                    log_path,
+                    exc_info=True,
+                )
+                log_path = None
             run_encode(
                 cmd,
                 on_progress=lambda pct: setattr(job, "progress", pct),
                 on_eta=job.set_eta,
                 cancel_event=job.cancel_event,
+                log_path=log_path,
             )
             # samestat against the still-open descriptor, not against a stat
             # captured earlier: holding the descriptor keeps the original inode
@@ -156,6 +200,8 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             os.close(fd)
             fd = _CLOSED
             os.replace(staging, dst)
+            job.staging_path = None
+            _persist(persist, job)
         except BaseException:
             # Covers failure and cancellation alike: a partial output must
             # never be left behind for the caller to mistake for a finished
@@ -168,6 +214,8 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
                 os.close(fd)
                 fd = _CLOSED
             _remove_partial(staging)
+            job.staging_path = None
+            _persist(persist, job)
             raise
     finally:
         # Already released on the success path, just before the rename.
@@ -177,6 +225,27 @@ def run_encode_job(job: Job, req: EncodeRequest) -> None:
             os.unlink(handle.name)
         except OSError:
             logger.warning("Could not remove temp preset file %s", handle.name)
+
+
+def _persist(persist: Callable[[Job], None] | None, job: Job) -> None:
+    if persist is not None:
+        persist(job)
+
+
+def _write_log_header(
+    log_path: str, binary: str, real: str, requested: str, preset: str, src: str
+) -> None:
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    header = (
+        f"binary: {binary}\n"
+        f"encoder: {real} (requested: {requested})\n"
+        f"preset: {preset}\n"
+        f"source: {src}\n"
+        f"started: {started}\n"
+        "\n"
+    )
+    with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+        fh.write(header)
 
 
 def _remove_partial(path: str) -> None:

@@ -175,6 +175,12 @@ def _watch_cancel(proc: "subprocess.Popen", cancel_event: threading.Event) -> No
             return
 
 
+def tail_lines(text: str, n: int) -> str:
+    """The last *n* non-empty lines of *text*, joined by newlines."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(lines[-n:])
+
+
 def run_encode(
     cmd: list[str],
     *,
@@ -182,14 +188,28 @@ def run_encode(
     cancel_event: threading.Event,
     timeout: float = 14400,
     on_eta: Callable[[int | None], None] | None = None,
+    log_path: str | None = None,
 ) -> None:
     """Run *cmd*, reporting 0-100 progress and honouring cancellation.
 
     HandBrake reports its own fractional progress, so unlike the ffmpeg
     runner no source duration is needed. The default timeout is four hours:
     a 4K CPU x265 encode of a feature film legitimately takes hours.
+
+    With *log_path*, HandBrake's stderr is appended to that file (which the
+    caller owns and may have pre-seeded with a header; its folder must
+    exist) and survives the run; otherwise it goes to a throwaway temp file.
+    On failure the error message is the last 20 lines of the log.
     """
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as errf:
+    if log_path is not None:
+        # "a+": every write lands at the end whatever the read position, so
+        # the header the caller wrote is kept; readable for the error tail.
+        log_file = open(log_path, "a+", encoding="utf-8", errors="replace")  # noqa: SIM115
+    else:
+        log_file = tempfile.TemporaryFile(
+            mode="w+", encoding="utf-8", errors="replace"
+        )
+    with log_file as errf:
         proc = subprocess.Popen(
             cmd,
             # Nothing writes to HandBrake's stdin; leaving it inherited risks
@@ -297,8 +317,8 @@ def run_encode(
             raise HandBrakeCancelled("Cancelled")
 
         errf.seek(0)
-        stderr = errf.read().strip()
-        raise HandBrakeError(stderr or f"HandBrake exited with code {returncode}")
+        tail = tail_lines(errf.read(), 20)
+        raise HandBrakeError(tail or f"HandBrake exited with code {returncode}")
 
 
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")

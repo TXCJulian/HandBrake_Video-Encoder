@@ -1,13 +1,14 @@
 """FastAPI application for the HandBrake encoder service."""
 
 import logging
+import os
 import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.requests import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as _HTTPException
 
 from app import config, encoder_map, encoders
@@ -49,6 +50,9 @@ async def lifespan(_app: FastAPI):
             "ENCODER_ALLOWED_ROOTS is empty - every request will be rejected with "
             "403 path_not_allowed. /health reports 'degraded' until it is set."
         )
+    interrupted = manager.recover()
+    if interrupted:
+        logger.warning("Marked %d job(s) interrupted by the restart", interrupted)
     manager.start()
     threading.Thread(target=encoders.available_encoders, daemon=True).start()
     stop = threading.Event()
@@ -63,6 +67,7 @@ async def lifespan(_app: FastAPI):
         # path would leave that child writing an uncollected partial.
         stop.set()
         manager.shutdown()
+        manager.store.cleanup_temp()
 
 
 app = FastAPI(title="HandBrake Video Encoder", version="0.1.0", lifespan=lifespan)
@@ -156,6 +161,8 @@ def health() -> dict:
         "gpu_name": gpu_name,
         "allowed_roots": config.ALLOWED_ROOTS,
         "workers": config.WORKERS,
+        "persistent": manager.store.persistent,
+        "data_dir": manager.store.root if manager.store.persistent else "",
     }
 
 
@@ -236,7 +243,14 @@ def post_job(req: EncodeRequest) -> dict:
         )
 
     try:
-        job = manager.submit(lambda j: run_encode_job(j, req))
+        job = manager.submit(
+            lambda j: run_encode_job(
+                j,
+                req,
+                log_path=manager.store.log_path(j.id),
+                persist=manager.persist,
+            )
+        )
     except QueueFull as exc:
         # Transient and retryable, unlike the other 503 below: the service is
         # healthy, just saturated. Retry-After gives the renamer something to
@@ -263,19 +277,47 @@ def post_job(req: EncodeRequest) -> dict:
     return {"job_id": job.id}
 
 
+def _job_not_found(job_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail={"code": "job_not_found", "reason": f"No job {job_id}"},
+    )
+
+
 def _require_job(job_id: str) -> Job:
     job = manager.get(job_id)
     if job is None:
-        raise HTTPException(status_code=404, detail={"code": "job_not_found"})
+        raise _job_not_found(job_id)
     return job
 
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
-    return _require_job(job_id).to_dict()
+    job = _require_job(job_id)
+    body = job.to_dict()
+    # Recomputed: a running job's log appears after its last persist, so the
+    # stored flag can be stale.
+    body["has_log"] = os.path.exists(manager.store.log_path(job_id))
+    return body
+
+
+@app.get("/jobs/{job_id}/log", response_class=PlainTextResponse)
+def get_job_log(job_id: str) -> PlainTextResponse:
+    """The HandBrake log, also while the job runs (partial)."""
+    _require_job(job_id)
+    try:
+        with open(manager.store.log_path(job_id), "rb") as fh:
+            data = fh.read()
+    except OSError:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "log_not_found", "reason": f"No log for job {job_id}"},
+        ) from None
+    # The log is raw HandBrake output and may hold non-UTF-8 bytes.
+    return PlainTextResponse(data.decode("utf-8", errors="replace"))
 
 
 @app.delete("/jobs/{job_id}", status_code=204)
 def delete_job(job_id: str) -> None:
     if not manager.delete(job_id):
-        raise HTTPException(status_code=404, detail={"code": "job_not_found"})
+        raise _job_not_found(job_id)

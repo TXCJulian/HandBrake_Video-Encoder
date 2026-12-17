@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 import threading
 
 import pytest
@@ -15,6 +16,12 @@ PRESET_DOC = {
 }
 
 
+def _run_job(job, req, log_path=None):
+    if log_path is None:
+        log_path = os.path.join(tempfile.mkdtemp(), "handbrake.log")
+    ops.run_encode_job(job, req, log_path=log_path)
+
+
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     media = tmp_path / "media1"
@@ -28,7 +35,7 @@ def source(tmp_path, monkeypatch):
 def test_writes_the_preset_to_a_temp_file_and_removes_it(source, monkeypatch):
     seen: dict = {}
 
-    def fake_run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def fake_run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         preset_file = cmd[cmd.index("--preset-import-file") + 1]
         seen["path"] = preset_file
         seen["content"] = json.loads(open(preset_file).read())
@@ -37,7 +44,7 @@ def test_writes_the_preset_to_a_temp_file_and_removes_it(source, monkeypatch):
 
     monkeypatch.setattr(ops, "run_encode", fake_run)
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
     assert seen["content"] == PRESET_DOC
@@ -49,7 +56,7 @@ def test_writes_the_preset_to_a_temp_file_and_removes_it(source, monkeypatch):
 def test_sets_output_path_and_encoder_used(source, monkeypatch):
     monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
     assert os.path.basename(job.output_path) == ".hbenc-abc123.mkv"
@@ -77,7 +84,7 @@ def test_staging_file_requests_group_write_for_umask_control(source, monkeypatch
     monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
 
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
 
@@ -85,7 +92,7 @@ def test_staging_file_requests_group_write_for_umask_control(source, monkeypatch
 
 
 def test_removes_the_partial_output_when_the_encode_fails(source, monkeypatch):
-    def fail(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def fail(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         dst = cmd[cmd.index("-o") + 1]
         open(dst, "w").write("partial")
         raise ops.HandBrakeError("boom")
@@ -93,7 +100,7 @@ def test_removes_the_partial_output_when_the_encode_fails(source, monkeypatch):
     monkeypatch.setattr(ops, "run_encode", fail)
     job = Job(id="abc123")
     with pytest.raises(ops.HandBrakeError):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     assert not os.path.exists(os.path.join(os.path.dirname(str(source)), ".hbenc-abc123.mkv"))
@@ -102,7 +109,7 @@ def test_removes_the_partial_output_when_the_encode_fails(source, monkeypatch):
 def test_never_touches_the_source_file(source, monkeypatch):
     monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
     assert source.read_text() == "source bytes"
@@ -111,7 +118,7 @@ def test_never_touches_the_source_file(source, monkeypatch):
 def test_rejects_an_unknown_preset_name(source):
     job = Job(id="abc123")
     with pytest.raises(ops.PresetError):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(source), preset_json=PRESET_DOC, preset_name="Nope"
         ))
 
@@ -132,7 +139,7 @@ def test_rejects_a_job_id_that_makes_the_output_collide_with_the_source(source, 
 
     job = Job(id="JOBID")
     with pytest.raises(ops.PathNotAllowed):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(colliding_source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     assert colliding_source.read_text() == "source bytes"
@@ -152,7 +159,7 @@ def test_rejects_a_job_id_that_makes_the_output_collide_with_the_source(source, 
 
 
 def _encode_writing(content="encoded"):
-    def _run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def _run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         dst = cmd[cmd.index("-o") + 1]
         with open(dst, "w") as fh:
             fh.write(content)
@@ -164,13 +171,13 @@ def test_encode_writes_to_an_unpredictable_staging_name(source, monkeypatch):
     job id must not be enough to pre-place a symlink there."""
     seen = {}
 
-    def _run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def _run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         seen["dst"] = cmd[cmd.index("-o") + 1]
         open(seen["dst"], "w").write("encoded")
 
     monkeypatch.setattr(ops, "run_encode", _run)
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
     staged = os.path.basename(seen["dst"])
@@ -196,7 +203,7 @@ def test_a_symlink_at_the_published_path_is_replaced_not_written_through(
 
     monkeypatch.setattr(ops, "run_encode", _encode_writing())
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
 
@@ -221,7 +228,7 @@ def test_a_symlink_at_the_staging_path_is_refused(source, monkeypatch):
     monkeypatch.setattr(ops, "run_encode", _encode_writing())
     job = Job(id="abc123")
     with pytest.raises(ops.PathNotAllowed):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     assert victim.read_text() == "PRECIOUS"
@@ -250,28 +257,28 @@ def test_a_swapped_staging_file_is_detected(source, monkeypatch):
     monkeypatch.setattr(ops.secrets, "token_hex", lambda _n: "fixedtoken")
     staged = source.parent / ".hbenc-abc123-fixedtoken.mkv"
 
-    def _swap(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def _swap(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         os.remove(str(staged))          # attacker unlinks our claimed file
         open(str(staged), "w").write("attacker's file")
 
     monkeypatch.setattr(ops, "run_encode", _swap)
     job = Job(id="abc123")
     with pytest.raises(ops.PathNotAllowed):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     assert not os.path.exists(str(source.parent / ".hbenc-abc123.mkv"))
 
 
 def test_a_failed_encode_leaves_no_staging_or_published_file(source, monkeypatch):
-    def fail(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def fail(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         open(cmd[cmd.index("-o") + 1], "w").write("partial")
         raise ops.HandBrakeError("boom")
 
     monkeypatch.setattr(ops, "run_encode", fail)
     job = Job(id="abc123")
     with pytest.raises(ops.HandBrakeError):
-        ops.run_encode_job(job, EncodeRequest(
+        _run_job(job, EncodeRequest(
             source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
         ))
     leftovers = [p for p in os.listdir(str(source.parent)) if p.startswith(".hbenc-")]
@@ -313,7 +320,7 @@ def hdr_map(tmp_path, monkeypatch):
 
 
 def _capture(seen):
-    def fake_run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None):
+    def fake_run(cmd, *, on_progress, cancel_event, timeout=0, on_eta=None, log_path=None):
         seen["cmd"] = cmd
         preset_file = cmd[cmd.index("--preset-import-file") + 1]
         seen["content"] = json.loads(open(preset_file).read())
@@ -324,7 +331,7 @@ def _capture(seen):
 def test_virtual_encoder_runs_hdr_binary_with_real_name(source, hdr_map, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(ops, "run_encode", _capture(seen))
-    ops.run_encode_job(Job(id="abc123"), EncodeRequest(
+    _run_job(Job(id="abc123"), EncodeRequest(
         source_path=str(source), preset_json=HDR_DOC, preset_name="HDR"
     ))
     assert seen["cmd"][0] == HDR_BIN
@@ -338,14 +345,14 @@ def test_rewrite_leaves_request_document_untouched(source, hdr_map, monkeypatch)
 
     monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
     req = EncodeRequest(source_path=str(source), preset_json=copy.deepcopy(HDR_DOC), preset_name="HDR")
-    ops.run_encode_job(Job(id="abc123"), req)
+    _run_job(Job(id="abc123"), req)
     assert req.preset_json == HDR_DOC
 
 
 def test_stock_preset_argv_is_unchanged(source, hdr_map, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(ops, "run_encode", _capture(seen))
-    ops.run_encode_job(Job(id="abc123"), EncodeRequest(
+    _run_job(Job(id="abc123"), EncodeRequest(
         source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
     ))
     assert seen["cmd"][0] == ops.config.HANDBRAKE_BIN
@@ -355,7 +362,168 @@ def test_stock_preset_argv_is_unchanged(source, hdr_map, monkeypatch):
 def test_encoder_used_reports_virtual_name(source, hdr_map, monkeypatch):
     monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
     job = Job(id="abc123")
-    ops.run_encode_job(job, EncodeRequest(
+    _run_job(job, EncodeRequest(
         source_path=str(source), preset_json=HDR_DOC, preset_name="HDR"
     ))
     assert job.encoder_used == "svt_av1_hdr_10bit"
+
+
+def test_log_starts_with_header(source, hdr_map, tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    log = tmp_path / "handbrake.log"
+    _run_job(Job(id="abc123"), EncodeRequest(
+        source_path=str(source), preset_json=HDR_DOC, preset_name="HDR"
+    ), log_path=str(log))
+    lines = log.read_text(encoding="utf-8").split("\n")
+    assert lines[0] == f"binary: {HDR_BIN}"
+    assert lines[1] == "encoder: svt_av1_10bit (requested: svt_av1_hdr_10bit)"
+    assert lines[2] == "preset: HDR"
+    assert lines[3] == f"source: {os.path.realpath(source)}"
+    assert lines[4].startswith("started: 20") and lines[4].endswith("+00:00")
+    assert lines[5] == ""
+
+
+def test_staging_path_recorded_during_encode_and_cleared_after(source, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["during"] = job.staging_path
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    job = Job(id="abc123")
+    _run_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ))
+    assert os.path.basename(seen["during"]).startswith(".hbenc-abc123")
+    assert job.staging_path is None
+
+
+def test_staging_path_cleared_after_failure(source, monkeypatch):
+    def fail(*a, **k):
+        raise ops.HandBrakeError("boom")
+
+    monkeypatch.setattr(ops, "run_encode", fail)
+    job = Job(id="abc123")
+    with pytest.raises(ops.HandBrakeError):
+        _run_job(job, EncodeRequest(
+            source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+        ))
+    assert job.staging_path is None
+
+
+def test_staging_path_is_persisted_while_running(source, tmp_path, monkeypatch):
+    import json as _json
+
+    from app.job_manager import JobManager
+    from app.job_store import JobStore
+
+    manager = JobManager(workers=1, store=JobStore(str(tmp_path / "store")))
+    job = Job(id="abc123")
+    manager._jobs[job.id] = job
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        record = os.path.join(manager.store.log_path(job.id)[: -len("handbrake.log")], "job.json")
+        seen["during"] = _json.load(open(record))["staging_path"]
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    log = manager.store.log_path(job.id)
+    os.makedirs(os.path.dirname(log))
+    ops.run_encode_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=log, persist=manager.persist)
+    record = os.path.join(os.path.dirname(log), "job.json")
+    assert os.path.basename(seen["during"]).startswith(".hbenc-abc123")
+    assert _json.load(open(record))["staging_path"] is None
+
+
+def test_unwritable_log_does_not_fail_the_encode(source, tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["log_path"] = kwargs.get("log_path")
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    blocker = tmp_path / "afile"
+    blocker.write_text("x")
+    job = Job(id="abc123")
+    _run_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(blocker / "sub" / "handbrake.log"))
+    assert seen["log_path"] is None
+
+
+def test_missing_log_folder_is_created(source, tmp_path, monkeypatch):
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    log = tmp_path / "missing" / "handbrake.log"
+    _run_job(Job(id="abc123"), EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(log))
+    assert log.read_text(encoding="utf-8").startswith("binary: ")
+
+
+def test_cancelled_job_does_not_recreate_its_log_folder(source, tmp_path, monkeypatch):
+    """DELETE between claim and header removes the job's folder and sets the
+    cancel event: the header must not bring the folder back."""
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["log_path"] = kwargs.get("log_path")
+
+    monkeypatch.setattr(ops, "run_encode", fake_run)
+    log = tmp_path / "jobs" / "abc123" / "handbrake.log"
+    job = Job(id="abc123")
+    job.cancel_event.set()
+    _run_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=str(log))
+    assert not (tmp_path / "jobs" / "abc123").exists()
+    assert seen["log_path"] is None
+
+
+def test_staging_path_is_persisted_before_the_file_is_claimed(source, monkeypatch):
+    """A crash right after the claim must leave a record recovery can use:
+    staging and output paths are persisted before the file exists."""
+    seen: list = []
+    real_open = os.open
+
+    def spy_open(path, *a, **k):
+        if os.path.basename(str(path)).startswith(".hbenc-abc123-"):
+            seen.append(("claim", os.path.exists(path)))
+        return real_open(path, *a, **k)
+
+    def persist(job):
+        if job.staging_path and not seen:
+            seen.append(("persist", job.staging_path, job.output_path,
+                         os.path.exists(job.staging_path)))
+
+    monkeypatch.setattr(ops.os, "open", spy_open)
+    monkeypatch.setattr(ops, "run_encode", lambda *a, **k: None)
+    job = Job(id="abc123")
+    ops.run_encode_job(job, EncodeRequest(
+        source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+    ), log_path=os.path.join(tempfile.mkdtemp(), "handbrake.log"), persist=persist)
+    assert seen[0][0] == "persist"
+    _, staging, output, existed = seen[0]
+    assert os.path.basename(staging).startswith(".hbenc-abc123-")
+    assert output == os.path.join(os.path.dirname(staging), ".hbenc-abc123.mkv")
+    assert existed is False
+    assert seen[1] == ("claim", False)
+
+
+def test_failed_claim_clears_the_persisted_staging_path(source, monkeypatch):
+    records: list = []
+
+    def refuse(path, *a, **k):
+        raise FileExistsError(17, "File exists")
+
+    monkeypatch.setattr(ops.os, "open", refuse)
+    job = Job(id="abc123")
+    with pytest.raises(ops.PathNotAllowed):
+        ops.run_encode_job(job, EncodeRequest(
+            source_path=str(source), preset_json=PRESET_DOC, preset_name="P1"
+        ), log_path=os.path.join(tempfile.mkdtemp(), "handbrake.log"),
+            persist=lambda j: records.append(j.staging_path))
+    assert job.staging_path is None
+    assert job.output_path is None
+    assert records[-1] is None

@@ -434,3 +434,57 @@ def test_build_encode_command_runs_the_given_binary():
     )
     assert cmd[0] == "/usr/local/bin/HandBrakeCLI-hdr"
     assert cmd[1:] == build_encode_command("/a/in.mkv", "/a/out.mkv", "/tmp/p.json", "P")[1:]
+
+
+def test_stderr_is_appended_to_log_path(fake_handbrake, tmp_path):
+    exe = fake_handbrake(
+        """
+        import sys
+        sys.stderr.write("one\\ntwo\\n")
+        """
+    )
+    log = tmp_path / "handbrake.log"
+    log.write_text("header\n", encoding="utf-8")
+    run_encode(
+        exe, on_progress=lambda _p: None, cancel_event=threading.Event(),
+        log_path=str(log),
+    )
+    assert log.read_text(encoding="utf-8") == "header\none\ntwo\n"
+
+
+def test_failure_error_is_last_20_lines(fake_handbrake, tmp_path):
+    exe = fake_handbrake(
+        """
+        import sys
+        for i in range(1, 51):
+            sys.stderr.write(f"line {i}\\n")
+        sys.exit(1)
+        """
+    )
+    log = tmp_path / "handbrake.log"
+    with pytest.raises(HandBrakeError) as info:
+        run_encode(
+            exe, on_progress=lambda _p: None, cancel_event=threading.Event(),
+            log_path=str(log),
+        )
+    assert str(info.value).split("\n") == [f"line {i}" for i in range(31, 51)]
+
+
+def test_non_utf8_stderr_is_replaced_not_raised(fake_handbrake, tmp_path):
+    exe = fake_handbrake(
+        """
+        import sys
+        sys.stderr.flush()
+        sys.stderr.buffer.write(b"\\xff\\xfe bad\\n")
+        sys.stderr.buffer.flush()
+        sys.exit(2)
+        """
+    )
+    log = tmp_path / "handbrake.log"
+    with pytest.raises(HandBrakeError) as info:
+        run_encode(
+            exe, on_progress=lambda _p: None, cancel_event=threading.Event(),
+            log_path=str(log),
+        )
+    assert "\ufffd" in str(info.value)
+    assert "\ufffd" in log.read_text(encoding="utf-8", errors="replace")

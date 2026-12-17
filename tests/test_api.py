@@ -1,5 +1,6 @@
 import os
 import time
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -176,6 +177,92 @@ def test_get_unknown_job_is_404(client):
 def test_delete_unknown_job_is_404(client):
     c, _ = client
     assert c.delete("/jobs/nope").status_code == 404
+
+
+def test_delete_unknown_job_404_has_reason(client):
+    c, _ = client
+    r = c.delete("/jobs/nope")
+    assert r.status_code == 404
+    assert r.json() == {"code": "job_not_found", "reason": "No job nope"}
+
+
+def test_get_unknown_job_404_has_reason(client):
+    c, _ = client
+    assert c.get("/jobs/nope").json()["reason"] == "No job nope"
+
+
+def _stored_job(status=JobStatus.COMPLETED):
+    # Unique id: the module-level manager's store outlives each test.
+    job = Job(id=f"logjob-{uuid.uuid4().hex[:8]}")
+    job.status = status
+    main.manager._jobs[job.id] = job
+    return job
+
+
+def _write_log(job, data: bytes):
+    path = main.manager.store.log_path(job.id)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def test_get_log_returns_plain_text(client):
+    c, _ = client
+    job = _stored_job()
+    _write_log(job, b"line one\nbad \xff byte\n")
+    r = c.get(f"/jobs/{job.id}/log")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "text/plain; charset=utf-8"
+    assert "line one" in r.text
+    assert "bad \ufffd byte" in r.text
+
+
+def test_get_log_while_running_returns_partial_log(client):
+    c, _ = client
+    job = _stored_job(JobStatus.RUNNING)
+    _write_log(job, b"encoding 10%\n")
+    r = c.get(f"/jobs/{job.id}/log")
+    assert r.status_code == 200
+    assert r.text == "encoding 10%\n"
+
+
+def test_get_log_unknown_job_404_with_reason(client):
+    c, _ = client
+    r = c.get("/jobs/nope/log")
+    assert r.status_code == 404
+    assert r.json() == {"code": "job_not_found", "reason": "No job nope"}
+
+
+def test_get_log_missing_file_404_log_not_found(client):
+    c, _ = client
+    job = _stored_job()
+    r = c.get(f"/jobs/{job.id}/log")
+    assert r.status_code == 404
+    assert r.json() == {"code": "log_not_found", "reason": f"No log for job {job.id}"}
+
+
+def test_job_payload_has_error_code_and_has_log(client):
+    c, _ = client
+    job = _stored_job(JobStatus.FAILED)
+    job.error_code = "interrupted"
+    body = c.get(f"/jobs/{job.id}").json()
+    assert body["error_code"] == "interrupted"
+    assert body["has_log"] is False
+    # Recomputed at request time: the log appears after the last persist.
+    _write_log(job, b"x")
+    assert c.get(f"/jobs/{job.id}").json()["has_log"] is True
+
+
+def test_health_reports_persistence(client, monkeypatch):
+    c, _ = client
+    body = c.get("/health").json()
+    assert body["persistent"] is False
+    assert body["data_dir"] == ""
+    monkeypatch.setattr(main.manager.store, "persistent", True)
+    monkeypatch.setattr(main.manager.store, "root", "/data")
+    body = c.get("/health").json()
+    assert body["persistent"] is True
+    assert body["data_dir"] == "/data"
 
 
 def test_post_jobs_returns_503_when_the_manager_is_not_running(client):
